@@ -42,6 +42,12 @@ pub struct ToolManifest {
     pub consistency: Consistency,
     pub compensability: Compensability,
     pub schema_version: u32,
+    /// Whether invoking this tool moves hardware / changes the physical
+    /// world (drive, arm, gripper). Physical tools are gated by the
+    /// e-stop latch in `kernel::Kernel::act` (doc ch. 24 P0): while the
+    /// latch is set they are held, never dispatched. Non-physical tools
+    /// are unaffected by the latch. Default is `false`.
+    pub physical: bool,
 }
 
 impl ToolManifest {
@@ -59,7 +65,14 @@ impl ToolManifest {
             consistency,
             compensability,
             schema_version: 1,
+            physical: false,
         }
+    }
+
+    /// Mark the tool as physical (see the `physical` field).
+    pub fn with_physical(mut self, physical: bool) -> Self {
+        self.physical = physical;
+        self
     }
 
     pub fn description_hash(&self) -> [u8; 32] {

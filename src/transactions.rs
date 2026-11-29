@@ -155,6 +155,14 @@ impl TxnManager {
         self.txns.get(&id).map(|t| t.state)
     }
 
+    /// The irreversible steps currently staged for this transaction, if
+    /// it exists. Read-only: the kernel uses it to check, before
+    /// releasing staged steps at commit time, whether any of them is a
+    /// physical action that the e-stop latch must still block.
+    pub fn staged_steps(&self, id: u64) -> Option<&[StagedStep]> {
+        self.txns.get(&id).map(|t| t.staged.as_slice())
+    }
+
     /// Preconditions are checked *before* anything executes: if the world
     /// is not in the required state, the transaction never starts (doc
     /// ch. 15) — it does not fail halfway.

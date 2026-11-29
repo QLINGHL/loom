@@ -1,8 +1,10 @@
 //! The microkernel (doc ch. 8): the only component allowed to change the
 //! world. It owns the capability authority, the tool registry, the effect
 //! type checker's signatures, the memory store, the transaction manager,
-//! per-agent quota groups, the trust scheduler — and the append-only,
-//! hash-chained action ledger that makes every decision replayable.
+//! per-agent quota groups, the trust scheduler, the safety monitor
+//! (latching e-stop, doc ch. 24) with the decision trace it records
+//! safety events into — and the append-only, hash-chained action ledger
+//! that makes every decision replayable.
 //!
 //! The ten primitives of doc ch. 8 map to methods:
 //! `intent_submit`, `ctx_attach`, `cap_request`, `act`, `txn_commit`,
@@ -10,21 +12,28 @@
 //! plus the first-class `undo`.
 //!
 //! `act()` is the narrow waist. In order, it: replays idempotent retries,
-//! verifies the capability (signature, lease, revocation, deny rules, use
+//! checks the e-stop latch for physical tools (latched ⇒ the action is
+//! held, never dispatched, and no capability use is consumed), verifies
+//! the capability (signature, lease, revocation, deny rules, use
 //! count), checks the capability covers the step, enforces the speculation
 //! barrier, charges the side-effect quota, and only then dispatches —
 //! through the registry, which re-checks the capability a second time
 //! (defense in depth). Irreversible effects are staged for the cooling-off
-//! window instead of dispatched.
+//! window instead of dispatched. The commit-time release of staged steps
+//! is the one other dispatch path, and it applies the same latch check,
+//! so a latched e-stop cannot be bypassed by staging first and
+//! committing later.
 
 use crate::capabilities::{CapError, Capability, CapabilityAuthority, LinearCapability, Scope};
 use crate::crypto::sha256_hex;
 use crate::memory::{Memory, MemoryError, Provenance, Recall};
+use crate::safety::{CollisionEvent, PhysicalAction, ResetAuthority, SafetyError, SafetyMonitor};
 pub use crate::schedulers::{AgentGroup, Quotas};
 use crate::schedulers::{QuotaError, TrustScheduler};
 use crate::speculation::{barrier_for, Barrier, StepProfile};
 use crate::taint::Tainted;
 use crate::tools::{Tool, ToolError, ToolRegistry};
+use crate::trace::DecisionTrace;
 use crate::transactions::{compensation_status, AppliedStep, CompStatus, StagedStep, TxnError, TxnManager, TxnState};
 use crate::typesys::{derive_risk, Compensability, Condition, Effect, Facts, Predicate, Risk, TypeChecker};
 use crate::{Clock, Value};
@@ -47,6 +56,7 @@ pub enum LedgerKind {
     Act,
     ActStaged,
     ActDenied,
+    ActHeldByEStop,
     TxnCommitted,
     TxnAborted,
     TxnUndone,
@@ -145,6 +155,10 @@ pub enum KernelError {
     SpeculationBarrier(Barrier),
     CapScopeMismatch { tool: String },
     TrustDenied { risk: Risk },
+    /// The e-stop is latched and a physical action was refused (held, or
+    /// a commit that would release a staged physical action). The action
+    /// was not dispatched and no capability use was consumed.
+    SafetyHeld { tool: String },
     UnknownTask { id: u64 },
     UnknownContext { id: u64 },
     UnknownYield { id: u64 },
@@ -167,6 +181,9 @@ impl std::fmt::Display for KernelError {
             }
             KernelError::TrustDenied { risk } => {
                 write!(f, "agent trust level too low for {}-risk capability", risk.name())
+            }
+            KernelError::SafetyHeld { tool } => {
+                write!(f, "e-stop latched: physical action for tool {tool} held, not dispatched")
             }
             KernelError::UnknownTask { id } => write!(f, "unknown task {id}"),
             KernelError::UnknownContext { id } => write!(f, "unknown context handle {id}"),
@@ -209,6 +226,22 @@ struct WatchSub {
     predicate: Predicate,
 }
 
+/// A physical action parked by the e-stop latch, with everything needed
+/// to re-dispatch it explicitly later: the monitor's held queue keeps the
+/// [`PhysicalAction`] summary, this map keeps the full `act()` call, so
+/// a reset never auto-runs anything and a re-dispatch re-verifies the
+/// capability (it may have expired or been revoked in the meantime).
+#[derive(Debug, Clone)]
+struct HeldAct {
+    agent: String,
+    txn: u64,
+    cap: Capability,
+    tool: String,
+    resource: String,
+    args: Value,
+    opts: ActOptions,
+}
+
 pub struct Kernel {
     clock: Rc<dyn Clock>,
     authority: CapabilityAuthority,
@@ -224,6 +257,14 @@ pub struct Kernel {
     yields: HashMap<u64, YieldTicket>,
     watches: Vec<WatchSub>,
     staged_caps: HashMap<u64, Vec<(StagedStep, Capability)>>,
+    /// Latching e-stop + collision gate for physical tools (doc ch. 24
+    /// P0). Owned here so `act()` — the narrow waist — consults it before
+    /// any physical dispatch. The kernel's own [`DecisionTrace`] is what
+    /// the monitor records trigger/reset events into.
+    safety: SafetyMonitor,
+    trace: DecisionTrace,
+    next_physical_id: u64,
+    held_acts: HashMap<u64, HeldAct>,
     next_task: u64,
     next_ctx: u64,
     next_yield: u64,
@@ -247,6 +288,10 @@ impl Kernel {
             yields: HashMap::new(),
             watches: Vec::new(),
             staged_caps: HashMap::new(),
+            safety: SafetyMonitor::new(),
+            trace: DecisionTrace::new(),
+            next_physical_id: 1,
+            held_acts: HashMap::new(),
             next_task: 1,
             next_ctx: 1,
             next_yield: 1,
@@ -306,6 +351,13 @@ impl Kernel {
 
     pub fn quota_state(&self, agent: &str) -> Option<&AgentGroup> {
         self.groups.get(agent)
+    }
+
+    /// How many times a capability has been consumed (audit
+    /// introspection — e.g. a physical action held by the e-stop must
+    /// not consume a use).
+    pub fn cap_uses(&self, cap_id: u64) -> u32 {
+        self.authority.uses_of(cap_id)
     }
 
     // -- Ledger ---------------------------------------------------------------
@@ -495,6 +547,105 @@ impl Kernel {
         Ok(self.txns.check_preconditions(txn, facts)?)
     }
 
+    // -- Safety: latching e-stop (doc ch. 24 P0) ------------------------------
+
+    /// The safety monitor: latch state, held actions, trigger/reset
+    /// counts. Read-only view; state changes go through the methods
+    /// below so every trigger/reset is recorded in the decision trace.
+    pub fn safety(&self) -> &SafetyMonitor {
+        &self.safety
+    }
+
+    /// The kernel's decision trace, which the safety monitor records
+    /// e-stop trigger/reset events into (auditable, hash-chained).
+    pub fn decision_trace(&self) -> &DecisionTrace {
+        &self.trace
+    }
+
+    /// Physical actions currently parked by the e-stop latch, in hold
+    /// order. A reset does not release them — see
+    /// [`Kernel::redispatch_held`].
+    pub fn held_physical_actions(&self) -> &[PhysicalAction] {
+        self.safety.held_actions()
+    }
+
+    /// Trigger the e-stop. Returns `true` if this call newly latched the
+    /// monitor; repeat triggers while latched are idempotent (`false`,
+    /// original reason and latch time stand, no duplicate trace entry).
+    /// The trigger is recorded in the decision trace. The e-stop path
+    /// never touches the model.
+    pub fn estop_trigger(&mut self, reason: &str) -> bool {
+        let now = self.clock.now_ms();
+        self.safety.trigger_estop(reason, now, &mut self.trace)
+    }
+
+    /// Handle a collision sensor event. Events at or above the monitor's
+    /// threshold auto-latch the e-stop (same semantics as
+    /// [`Kernel::estop_trigger`]); below-threshold events are ignored.
+    /// Returns `true` only if this event newly latched the monitor.
+    pub fn on_collision(&mut self, event: CollisionEvent) -> bool {
+        let now = self.clock.now_ms();
+        self.safety.on_collision(event, now, &mut self.trace)
+    }
+
+    /// Reset a latched e-stop. Only an explicit human reset is accepted
+    /// — the operator name is the audit record of who cleared it. The
+    /// reset is recorded in the decision trace. Held actions stay held;
+    /// they need an explicit [`Kernel::redispatch_held`] each.
+    pub fn estop_reset(&mut self, operator: &str) -> Result<(), SafetyError> {
+        let now = self.clock.now_ms();
+        self.safety.reset_estop(
+            ResetAuthority::Human { operator: operator.to_string() },
+            now,
+            &mut self.trace,
+        )
+    }
+
+    /// Explicitly re-dispatch one held physical action after a reset.
+    /// Returns `Ok(None)` if no held action has that id, and
+    /// `Ok(Some(Value::text("held:estop")))` if the e-stop has latched
+    /// again — the action stays held. Otherwise the stored `act()` call
+    /// is re-run in full (capability re-verified, cooling-off staging
+    /// still applies to irreversible actions) and the action leaves both
+    /// held queues only on success, so a failed re-dispatch loses
+    /// nothing. A reset alone never calls this: nothing auto-runs.
+    pub fn redispatch_held(&mut self, action_id: u64) -> Result<Option<Value>, KernelError> {
+        let Some(held) = self.held_acts.get(&action_id).cloned() else {
+            return Ok(None);
+        };
+        if self.safety.is_latched() {
+            return Ok(Some(Value::text("held:estop")));
+        }
+        let result = self.act(
+            &held.agent,
+            held.txn,
+            &held.cap,
+            &held.tool,
+            &held.resource,
+            held.args.clone(),
+            held.opts.clone(),
+        );
+        match result {
+            Ok(value) => {
+                // The re-run succeeded (dispatched, or staged for
+                // cooling-off if irreversible): release from both queues.
+                self.safety.dispatch_held(action_id);
+                self.held_acts.remove(&action_id);
+                Ok(Some(value))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Drop one held physical action without dispatching it (e.g. the
+    /// operator discards a stale motion after inspecting the scene).
+    /// Returns `false` if no held action has that id.
+    pub fn drop_held(&mut self, action_id: u64) -> bool {
+        let from_monitor = self.safety.drop_held(action_id);
+        let from_kernel = self.held_acts.remove(&action_id).is_some();
+        from_monitor || from_kernel
+    }
+
     // -- Primitive: act ------------------------------------------------------------
 
     /// The unique entry point that changes the world. See the module docs
@@ -518,6 +669,48 @@ impl Kernel {
             if let Some(prev) = self.txns.lookup_idempotent(&opts.idempotency_key) {
                 self.log(agent, LedgerKind::Act, Some(tool), Some(resource), Some(cap), Some(txn), format!("idempotent replay of key {}", opts.idempotency_key));
                 return Ok(prev);
+            }
+        }
+
+        // Safety gate (doc ch. 24 P0): a latched e-stop blocks physical
+        // dispatch before any capability is consumed — a held action costs
+        // no cap use and no quota, and the replay above already proved a
+        // re-execution is not what is happening here. The action is
+        // parked in the monitor's held queue (with its full call kept in
+        // `held_acts`) and only an explicit `redispatch_held` after a
+        // human reset releases it. Non-physical tools are unaffected by
+        // the latch. An unknown tool falls through to the normal
+        // NotFound path below.
+        if let Some((physical, tier)) =
+            self.registry.manifest(tool).map(|m| (m.physical, m.compensability))
+        {
+            if physical && self.safety.is_latched() {
+                let id = self.next_physical_id;
+                self.next_physical_id += 1;
+                let action = PhysicalAction::new(id, format!("{tool} on {resource}"), tier);
+                self.safety.submit(action);
+                self.held_acts.insert(
+                    id,
+                    HeldAct {
+                        agent: agent.to_string(),
+                        txn,
+                        cap: cap.clone(),
+                        tool: tool.to_string(),
+                        resource: resource.to_string(),
+                        args: args.clone(),
+                        opts: opts.clone(),
+                    },
+                );
+                self.log(
+                    agent,
+                    LedgerKind::ActHeldByEStop,
+                    Some(tool),
+                    Some(resource),
+                    Some(cap),
+                    Some(txn),
+                    format!("e-stop latched: physical action {id} held, not dispatched"),
+                );
+                return Ok(Value::text("held:estop"));
             }
         }
 
@@ -671,6 +864,22 @@ impl Kernel {
     }
 
     pub fn txn_commit(&mut self, agent: &str, txn: u64, user_confirmed: bool) -> Result<(), KernelError> {
+        // Safety gate (doc ch. 24 P0): the commit-time release of staged
+        // steps is the one dispatch path besides `act()` — a latched
+        // e-stop blocks it too, or staging first and committing later
+        // would bypass the latch. Checked before `begin_commit`, so the
+        // transaction is left untouched (still PendingCoolingOff) and the
+        // commit can be retried after a human reset; nothing auto-runs.
+        if self.safety.is_latched() {
+            if let Some(staged) = self.txns.staged_steps(txn) {
+                if let Some(step) = staged
+                    .iter()
+                    .find(|s| self.registry.manifest(&s.tool).is_some_and(|m| m.physical))
+                {
+                    return Err(KernelError::SafetyHeld { tool: step.tool.clone() });
+                }
+            }
+        }
         let staged = self.txns.begin_commit(txn, self.clock.now_ms(), user_confirmed)?;
         if !staged.is_empty() {
             let caps = self.staged_caps.remove(&txn).unwrap_or_default();
@@ -906,13 +1115,93 @@ mod tests {
         }
     }
 
+    /// A physical tool: moves the robot arm. Windowed compensability
+    /// (re-open the gripper / move back within the window).
+    struct ArmTool {
+        manifest: crate::tools::ToolManifest,
+        moves: Vec<String>,
+    }
+    impl ArmTool {
+        fn new() -> Self {
+            ArmTool {
+                manifest: crate::tools::ToolManifest::new(
+                    "arm.move",
+                    "Move the robot arm.",
+                    &[Effect::Write],
+                    Consistency::Causal,
+                    Compensability::Partial { window_ms: 5_000 },
+                )
+                .with_physical(true),
+                moves: Vec::new(),
+            }
+        }
+    }
+    impl Tool for ArmTool {
+        fn manifest(&self) -> &crate::tools::ToolManifest {
+            &self.manifest
+        }
+        fn manifest_mut(&mut self) -> &mut crate::tools::ToolManifest {
+            &mut self.manifest
+        }
+        fn invoke(&mut self, args: &Value) -> Result<Value, ToolError> {
+            let dest = args.get("to").and_then(|v| v.as_text()).unwrap_or("home").to_string();
+            self.moves.push(dest.clone());
+            Ok(Value::text(format!("moved:{dest}")))
+        }
+        fn compensate(&mut self, args: &Value, _result: &Value) -> Result<(), ToolError> {
+            let dest = args.get("to").and_then(|v| v.as_text()).unwrap_or("home");
+            self.moves.retain(|e| e != dest);
+            Ok(())
+        }
+    }
+
+    /// A physical tool: drives the chassis. Irreversible — the wheels
+    /// moved — so it goes through the cooling-off staging like any
+    /// irreversible effect.
+    struct DriveTool {
+        manifest: crate::tools::ToolManifest,
+        odometer_m: i64,
+    }
+    impl DriveTool {
+        fn new() -> Self {
+            DriveTool {
+                manifest: crate::tools::ToolManifest::new(
+                    "chassis.drive",
+                    "Drive the chassis.",
+                    &[Effect::Write],
+                    Consistency::Causal,
+                    Compensability::Irreversible,
+                )
+                .with_physical(true),
+                odometer_m: 0,
+            }
+        }
+    }
+    impl Tool for DriveTool {
+        fn manifest(&self) -> &crate::tools::ToolManifest {
+            &self.manifest
+        }
+        fn manifest_mut(&mut self) -> &mut crate::tools::ToolManifest {
+            &mut self.manifest
+        }
+        fn invoke(&mut self, args: &Value) -> Result<Value, ToolError> {
+            let meters = args.get("meters").and_then(|v| v.as_int()).unwrap_or(0);
+            self.odometer_m += meters;
+            Ok(Value::text(format!("drove:{meters}m")))
+        }
+    }
+
     fn setup() -> (Kernel, Rc<ManualClock>) {
         let clock = Rc::new(ManualClock::new(1_000_000));
         let mut k = Kernel::new(b"kernel-secret".to_vec(), clock.clone());
         k.register_tool(Box::new(CalTool::new()));
         k.register_tool(Box::new(BankTool::new()));
+        k.register_tool(Box::new(ArmTool::new()));
+        k.register_tool(Box::new(DriveTool::new()));
         k.approve_tool("cal.write").unwrap();
         k.approve_tool("bank.transfer").unwrap();
+        k.approve_tool("arm.move").unwrap();
+        k.approve_tool("chassis.drive").unwrap();
         (k, clock)
     }
 
@@ -928,8 +1217,34 @@ mod tests {
             .unwrap()
     }
 
+    fn arm_cap(k: &mut Kernel, agent: &str) -> Capability {
+        k.cap_request(agent, Scope::new("arm.move", &["arm"], &[Effect::Write]), 600_000)
+            .unwrap()
+    }
+
+    fn drive_cap(k: &mut Kernel, agent: &str) -> Capability {
+        k.cap_request(agent, Scope::new("chassis.drive", &["chassis"], &[Effect::Write]), 600_000)
+            .unwrap()
+    }
+
     fn write_args() -> Value {
         Value::map(vec![("title", Value::text("Shanghai trip"))])
+    }
+
+    fn arm_args() -> Value {
+        Value::map(vec![("to", Value::text("shelf"))])
+    }
+
+    fn drive_args() -> Value {
+        Value::map(vec![("meters", Value::int(1))])
+    }
+
+    fn arm_opts(key: &str) -> ActOptions {
+        ActOptions { idempotency_key: key.into(), why: "move arm".into(), ..Default::default() }
+    }
+
+    fn drive_opts(key: &str) -> ActOptions {
+        ActOptions { idempotency_key: key.into(), why: "drive".into(), ..Default::default() }
     }
 
     #[test]
@@ -1138,5 +1453,218 @@ mod tests {
         // prev_hash no longer matches, so verification must fail.
         k.ledger[0].hash = "forged".to_string();
         assert!(!k.verify_ledger_chain());
+    }
+
+    // -- Safety: e-stop wired into act() (doc ch. 24 P0) ---------------------
+
+    #[test]
+    fn estop_latched_blocks_physical_act_but_not_digital_act() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let cal = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        assert!(k.estop_trigger("operator pressed e-stop"));
+        assert!(k.safety().is_latched());
+        // Physical act is held: no dispatch, no capability use consumed.
+        let out = k
+            .act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-1"))
+            .unwrap();
+        assert_eq!(out, Value::text("held:estop"));
+        assert_eq!(k.held_physical_actions().len(), 1);
+        assert_eq!(k.held_physical_actions()[0].id, 1);
+        assert_eq!(k.cap_uses(arm.id()), 0, "held action consumes no capability use");
+        assert!(k.ledger().iter().any(|e| e.kind == LedgerKind::ActHeldByEStop));
+        assert!(
+            !k.ledger()
+                .iter()
+                .any(|e| e.kind == LedgerKind::Act && e.tool.as_deref() == Some("arm.move")),
+            "the arm never moved"
+        );
+        // A non-physical act still dispatches while latched: the latch
+        // gates the physical world, not the digital one.
+        let out = k
+            .act("agent", txn, &cal, "cal.write", "calendar", write_args(), ActOptions { idempotency_key: "evt-h".into(), ..Default::default() })
+            .unwrap();
+        assert_eq!(out, Value::text("created:Shanghai trip"));
+    }
+
+    #[test]
+    fn physical_act_dispatches_when_clear() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        let out = k
+            .act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-2"))
+            .unwrap();
+        assert_eq!(out, Value::text("moved:shelf"));
+        assert!(k.held_physical_actions().is_empty());
+        assert!(k.ledger().iter().any(|e| e.kind == LedgerKind::Act
+            && e.tool.as_deref() == Some("arm.move")));
+        k.txn_commit("agent", txn, false).unwrap();
+        // Undo proves the arm really moved and can be compensated
+        // (windowed tier).
+        let report = k.undo("agent", txn).unwrap();
+        assert_eq!(report.compensated, vec!["arm.move".to_string()]);
+    }
+
+    #[test]
+    fn reset_restores_dispatch_but_held_does_not_auto_run() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.estop_trigger("bump");
+        let held = k
+            .act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-3"))
+            .unwrap();
+        assert_eq!(held, Value::text("held:estop"));
+        // Reset alone releases nothing.
+        k.estop_reset("op-1").unwrap();
+        assert!(!k.safety().is_latched());
+        assert_eq!(k.held_physical_actions().len(), 1, "reset does not auto-run held actions");
+        // New actions dispatch again, but the held one stays parked.
+        let out = k
+            .act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-4"))
+            .unwrap();
+        assert_eq!(out, Value::text("moved:shelf"));
+        assert_eq!(k.held_physical_actions().len(), 1);
+        // Only an explicit re-dispatch releases it.
+        let out = k.redispatch_held(1).unwrap().unwrap();
+        assert_eq!(out, Value::text("moved:shelf"));
+        assert!(k.held_physical_actions().is_empty());
+        assert_eq!(k.redispatch_held(1).unwrap(), None, "already released");
+        // The arm moved exactly twice (fresh act + re-dispatch), never
+        // for the hold itself.
+        assert_eq!(
+            k.ledger()
+                .iter()
+                .filter(|e| e.kind == LedgerKind::Act && e.tool.as_deref() == Some("arm.move"))
+                .count(),
+            2
+        );
+        // Trigger and reset both left auditable trace entries.
+        assert_eq!(k.decision_trace().len(), 2);
+        assert!(k.decision_trace().verify_chain());
+        assert!(k
+            .decision_trace()
+            .points()
+            .iter()
+            .all(|p| p.kind == crate::trace::DecisionKind::Safety));
+    }
+
+    #[test]
+    fn collision_auto_latches_and_blocks_act() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        assert!(k.on_collision(CollisionEvent::new("bumper-front", 1.0)));
+        assert!(k.safety().is_latched());
+        assert!(k.safety().latched_reason().unwrap().contains("bumper-front"));
+        let out = k
+            .act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-5"))
+            .unwrap();
+        assert_eq!(out, Value::text("held:estop"));
+    }
+
+    #[test]
+    fn repeat_trigger_is_idempotent_at_kernel_level() {
+        let (mut k, _c) = setup();
+        assert!(k.estop_trigger("first"));
+        assert!(!k.estop_trigger("second"), "already latched");
+        assert_eq!(k.safety().trigger_count(), 1);
+        assert_eq!(k.safety().latched_reason(), Some("first"));
+        assert_eq!(k.decision_trace().len(), 1, "no duplicate audit entry");
+        assert!(k.decision_trace().verify_chain());
+    }
+
+    #[test]
+    fn reset_when_clear_is_an_error_at_kernel_level() {
+        let (mut k, _c) = setup();
+        assert!(matches!(k.estop_reset("op-1"), Err(SafetyError::NotLatched)));
+        assert_eq!(k.decision_trace().len(), 0, "failed reset leaves no audit entry");
+    }
+
+    #[test]
+    fn commit_refuses_physical_release_while_latched() {
+        let (mut k, clock) = setup();
+        trust_up(&mut k, "agent");
+        let drive = drive_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        let out = k
+            .act("agent", txn, &drive, "chassis.drive", "chassis", drive_args(), drive_opts("drv-1"))
+            .unwrap();
+        assert_eq!(out, Value::text("pending:cooling-off"));
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff));
+        // Latched before the cooling-off window ends: commit must refuse,
+        // and the staged step must survive for a later retry — staging
+        // first and committing later must not bypass the latch.
+        k.estop_trigger("operator pressed e-stop");
+        clock.advance(DEFAULT_COOLING_OFF_MS + 1);
+        let err = k.txn_commit("agent", txn, false).unwrap_err();
+        assert!(matches!(err, KernelError::SafetyHeld { .. }));
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff), "commit left the txn untouched");
+        // After a human reset the same commit goes through and the
+        // wheels move (cooling-off release in the ledger).
+        k.estop_reset("op-1").unwrap();
+        k.txn_commit("agent", txn, false).unwrap();
+        assert_eq!(k.txn_state(txn), Some(TxnState::Committed));
+        assert!(k.ledger().iter().any(|e| e.kind == LedgerKind::Act
+            && e.tool.as_deref() == Some("chassis.drive")));
+    }
+
+    #[test]
+    fn redispatch_held_while_relatched_stays_held() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.estop_trigger("first");
+        k.act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-6")).unwrap();
+        k.estop_reset("op-1").unwrap();
+        k.estop_trigger("second");
+        assert_eq!(k.redispatch_held(1).unwrap(), Some(Value::text("held:estop")));
+        assert_eq!(k.held_physical_actions().len(), 1, "still parked, not dispatched");
+        assert_eq!(
+            k.cap_uses(arm.id()),
+            0,
+            "neither the hold nor the refused re-dispatch consumed a use"
+        );
+    }
+
+    #[test]
+    fn held_irreversible_redispatch_goes_to_cooling_off() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let drive = drive_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.estop_trigger("bump");
+        let held = k
+            .act("agent", txn, &drive, "chassis.drive", "chassis", drive_args(), drive_opts("drv-2"))
+            .unwrap();
+        assert_eq!(held, Value::text("held:estop"));
+        k.estop_reset("op-1").unwrap();
+        // Re-dispatch routes the irreversible drive through the existing
+        // cooling-off staging — no new reversibility scheme.
+        let out = k.redispatch_held(1).unwrap().unwrap();
+        assert_eq!(out, Value::text("pending:cooling-off"));
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff));
+        assert!(k.held_physical_actions().is_empty());
+    }
+
+    #[test]
+    fn drop_held_discards_without_dispatch() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.estop_trigger("bump");
+        k.act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-7")).unwrap();
+        assert!(k.drop_held(1));
+        assert!(!k.drop_held(1), "already dropped");
+        assert!(k.held_physical_actions().is_empty());
+        assert_eq!(k.redispatch_held(1).unwrap(), None, "dropped actions cannot be re-dispatched");
     }
 }
