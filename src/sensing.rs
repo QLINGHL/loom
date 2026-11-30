@@ -24,6 +24,19 @@
 //! 轮询与事件驱动的成本对比见 [`polling_daily_mwh`] 与
 //! [`event_driven_daily_mwh`]：轮询的成本由频率决定，事件驱动的
 //! 成本由真实意图数决定——意图越稀疏，事件驱动赢得越多。
+//!
+//! 可见开关（设计文档第 19 章「环境感知要有可见的开关」）：
+//! 常驻感知默认全部在端侧处理，原始传感器数据不出设备——
+//! [`SensingDaemon::authorize_raw_export`] 是唯一的原始数据出口，
+//! 它恒拒绝；离开 daemon 的只有派生的唤醒判决与聚合统计。
+//! 感知有一盏物理可见的指示灯（[`Indicator`]），它由实际感知状态
+//! 派生、没有独立的设置接口，开关与指示灯严格同步，不存在
+//! 「灯灭了但还在偷偷感知」或「灯亮着但其实没在感知」的状态。
+//! 一键关闭（[`SensingDaemon::set_sensing_enabled`]）后 daemon 进入
+//! [`PowerState::Off`]（传感器 fabric 断电，0 mW），事件直接返回
+//! [`StayAsleepReason::SensingDisabled`]，状态切换与阈值校准冻结，
+//! [`SensingDaemon::degradation`] 显式报告停掉的能力与手动唤醒回退，
+//! 而不是偷偷继续。规则与阈值在关闭期间保留，重新开启即恢复。
 
 use crate::Clock;
 use std::collections::{BTreeMap, VecDeque};
@@ -66,6 +79,10 @@ pub const DAY_MS: u64 = 86_400_000;
 /// NPU 的功耗状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerState {
+    /// 关断：感知开关被一键关闭，传感器 fabric 断电（第 19 章）。
+    /// 只有重新开启才能离开本状态，状态切换方法在关断期间是
+    /// no-op，不会偷偷把感知打开。
+    Off,
     /// 深睡：传感器 fabric 最低功耗，只放行关键规则的唤醒。
     DeepSleep,
     /// 监听：廉价传感器 + 规则引擎常开，默认待机状态。
@@ -75,9 +92,10 @@ pub enum PowerState {
 }
 
 impl PowerState {
-    /// 该状态的功耗（mW）。
+    /// 该状态的功耗（mW）。关断态为 0：传感器 fabric 已断电。
     pub fn power_mw(self) -> f64 {
         match self {
+            PowerState::Off => 0.0,
             PowerState::DeepSleep => POWER_DEEP_SLEEP_MW,
             PowerState::Listening => POWER_LISTENING_MW,
             PowerState::Awake => POWER_AWAKE_MW,
@@ -230,6 +248,8 @@ pub enum StayAsleepReason {
     BudgetExhausted,
     /// 深睡时段，且该规则不是关键规则。
     DeepSleep,
+    /// 感知开关被一键关闭：传感器 fabric 已断电，事件不可能唤醒。
+    SensingDisabled,
 }
 
 /// 一次事件的唤醒判决。
@@ -240,6 +260,46 @@ pub enum WakeDecision {
     /// 继续睡：附带原因。
     StayAsleep { reason: StayAsleepReason },
 }
+
+/// 物理可见的感知指示灯（设计文档第 19 章）。
+///
+/// 它由实际感知状态派生，没有独立的设置接口：灯亮当且仅当感知
+/// 开关开启且 daemon 不在关断态。调用方只能读它，不能直接点亮
+/// 或熄灭它——这是「指示」与「开关」不脱节的唯一保证。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Indicator {
+    /// 感知正在运行（监听 / 深睡 / 唤醒中）：用户看得见它在工作。
+    Lit,
+    /// 感知已一键关闭：传感器 fabric 断电，没有任何感知在运行。
+    Dark,
+}
+
+/// 感知关闭期间的显式降级报告（设计文档第 19 章：关闭后系统
+/// 明确降级，而不是偷偷继续）。只在开关关闭时存在。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensingDegradation {
+    /// 停掉的能力：每条唤醒规则对应的唤醒能力 + 主动意图感知。
+    pub disabled_capabilities: Vec<String>,
+    /// 回退路径：关闭期间用户仍能用什么唤醒系统。
+    pub fallback: &'static str,
+}
+
+/// 原始传感器数据试图离开设备时被拒绝的原因。
+///
+/// 常驻感知默认全部在端侧处理：原始数据（音频、动作轨迹、位置
+/// 采样）不出设备。[`SensingDaemon::authorize_raw_export`] 是唯一
+/// 的原始数据出口，它恒返回本错误——离开 daemon 的只能是派生的
+/// 唤醒判决与聚合统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawExportDenied;
+
+impl std::fmt::Display for RawExportDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "raw sensor data never leaves the device (doc ch. 19)")
+    }
+}
+
+impl std::error::Error for RawExportDenied {}
 
 /// 常驻感知守护进程：持有唤醒规则、阈值、能量账本与唤醒统计，
 /// 是「事件驱动唤醒」机制的完整实现。时间一律走注入的 [`Clock`]，
@@ -273,6 +333,14 @@ pub struct SensingDaemon<'a> {
     last_wake_ms: BTreeMap<String, u64>,
     /// 每条规则的唤醒次数（用于统计与报告）。
     wakes_per_rule: BTreeMap<String, u32>,
+    /// 感知开关（第 19 章）：一键关闭即断电。默认开启。
+    sensing_enabled: bool,
+    /// 开关被拨动的总次数（重复拨到同一档位不计）。
+    switch_toggles: u32,
+    /// 本次关闭的起始时刻（ms）；开启时为 `None`。
+    disabled_since_ms: Option<u64>,
+    /// 累计处于关闭状态的时间（ms）。
+    total_disabled_ms: u64,
 }
 
 impl<'a> SensingDaemon<'a> {
@@ -300,11 +368,95 @@ impl<'a> SensingDaemon<'a> {
             recent_outcomes: VecDeque::new(),
             last_wake_ms: BTreeMap::new(),
             wakes_per_rule: BTreeMap::new(),
+            sensing_enabled: true,
+            switch_toggles: 0,
+            disabled_since_ms: None,
+            total_disabled_ms: 0,
         }
     }
 
     pub fn state(&self) -> PowerState {
         self.state
+    }
+
+    /// 感知开关是否开启。默认开启。
+    pub fn sensing_enabled(&self) -> bool {
+        self.sensing_enabled
+    }
+
+    /// 开关被拨动的总次数。
+    pub fn switch_toggles(&self) -> u32 {
+        self.switch_toggles
+    }
+
+    /// 累计处于关闭状态的时间（ms）。调用前先 [`sync`](Self::sync)
+    /// 结算到当前时刻，否则读数停在上一次事件或状态切换的边界。
+    pub fn total_disabled_ms(&self) -> u64 {
+        self.total_disabled_ms
+            + self.disabled_since_ms.map(|since| self.clock.now_ms().saturating_sub(since)).unwrap_or(0)
+    }
+
+    /// 物理可见的指示灯：由实际感知状态派生，没有独立的设置接口。
+    /// 灯亮当且仅当开关开启且 daemon 不在关断态。
+    pub fn indicator(&self) -> Indicator {
+        if self.sensing_enabled && self.state != PowerState::Off {
+            Indicator::Lit
+        } else {
+            Indicator::Dark
+        }
+    }
+
+    /// 一键开关（第 19 章）。关闭：结算当前状态的停留能量后进入
+    /// [`PowerState::Off`]，传感器 fabric 断电；规则、阈值、唤醒统计
+    /// 全部保留，重新开启即恢复。开启：回到默认待机
+    /// [`PowerState::Listening`]。重复拨到同一档位是 no-op，不计
+    /// 次数、不改状态。
+    pub fn set_sensing_enabled(&mut self, enabled: bool) {
+        if enabled == self.sensing_enabled {
+            return;
+        }
+        self.switch_toggles += 1;
+        if enabled {
+            if let Some(since) = self.disabled_since_ms.take() {
+                self.total_disabled_ms =
+                    self.total_disabled_ms.saturating_add(self.clock.now_ms().saturating_sub(since));
+            }
+            self.sensing_enabled = true;
+            // 关闭期间 accrue 是零功耗，但仍结算一次，保证
+            // `state_since_ms` 不带旧状态的残留。
+            self.accrue();
+            self.state = PowerState::Listening;
+            self.state_since_ms = self.clock.now_ms();
+        } else {
+            self.accrue();
+            self.sensing_enabled = false;
+            self.state = PowerState::Off;
+            self.state_since_ms = self.clock.now_ms();
+            self.disabled_since_ms = Some(self.clock.now_ms());
+        }
+    }
+
+    /// 关闭期间的显式降级报告：停掉的能力与回退路径。开关开启时
+    /// 为 `None`——没有降级，就不报降级。
+    pub fn degradation(&self) -> Option<SensingDegradation> {
+        if self.sensing_enabled {
+            return None;
+        }
+        let mut disabled_capabilities: Vec<String> =
+            self.rules.iter().map(|r| format!("{}唤醒", r.name)).collect();
+        disabled_capabilities.push("主动意图感知".to_string());
+        Some(SensingDegradation {
+            disabled_capabilities,
+            fallback: "仅手动唤醒可用",
+        })
+    }
+
+    /// 原始传感器数据离设备的授权点：第 19 章要求原始数据不出设备，
+    /// 所以本方法恒拒绝。调用方想要的只能是派生的唤醒判决
+    /// （[`WakeDecision`]）与聚合统计（[`SensingDaemon::render`] 等），
+    /// 那些本来就不含原始数据。
+    pub fn authorize_raw_export(&self) -> Result<(), RawExportDenied> {
+        Err(RawExportDenied)
     }
 
     pub fn threshold(&self) -> f64 {
@@ -341,23 +493,40 @@ impl<'a> SensingDaemon<'a> {
     }
 
     /// 进入深睡（例如夜间）：功耗降到最低，只有关键规则能唤醒。
+    /// 开关关闭期间是 no-op：状态切换不能偷偷把感知打开。
     pub fn enter_deep_sleep(&mut self) {
+        if !self.sensing_enabled {
+            return;
+        }
         self.set_state(PowerState::DeepSleep);
     }
 
-    /// 回到监听状态（默认待机）。
+    /// 回到监听状态（默认待机）。开关关闭期间是 no-op。
     pub fn enter_listening(&mut self) {
+        if !self.sensing_enabled {
+            return;
+        }
         self.set_state(PowerState::Listening);
     }
 
-    /// NPU 处理完意图后回到监听状态。
+    /// NPU 处理完意图后回到监听状态。开关关闭期间是 no-op。
     pub fn go_back_to_sleep(&mut self) {
+        if !self.sensing_enabled {
+            return;
+        }
         self.set_state(PowerState::Listening);
     }
 
     /// 处理一次廉价传感器事件，返回唤醒判决。无论唤醒与否，
     /// 产生事件的廉价传感器本身的能量都会记账。
+    ///
+    /// 开关关闭时直接返回 [`StayAsleepReason::SensingDisabled`]：
+    /// 传感器 fabric 已断电，事件不可能产生——这里不计传感器能量、
+    /// 不碰规则、不唤醒。
     pub fn on_event(&mut self, event: &SensorEvent) -> WakeDecision {
+        if !self.sensing_enabled {
+            return WakeDecision::StayAsleep { reason: StayAsleepReason::SensingDisabled };
+        }
         self.accrue();
         self.energy_uj = self.energy_uj.saturating_add(event.kind.sensor_cost_uj());
 
@@ -413,7 +582,12 @@ impl<'a> SensingDaemon<'a> {
     /// 上报一次唤醒的结果：唤醒后是否真的处理了用户意图。
     /// 误唤醒积累到超过目标就抬高阈值（样本不足时不调，避免
     /// 开局几次偶然误唤醒就把阈值抬死）。
+    ///
+    /// 开关关闭期间是 no-op：关闭时不可能有唤醒结果。
     pub fn report_wake_outcome(&mut self, useful: bool) {
+        if !self.sensing_enabled {
+            return;
+        }
         if useful {
             self.useful_wakes += 1;
         } else {
@@ -436,7 +610,13 @@ impl<'a> SensingDaemon<'a> {
 
     /// 上报一次漏掉的意图（用户不得不手动唤醒）：阈值太高的
     /// 直接证据，立即降低阈值一档。
+    ///
+    /// 开关关闭期间是 no-op：关闭时手动唤醒是预期的回退路径，
+    /// 不是阈值太高的证据，不能因此把阈值调低。
     pub fn report_missed_intent(&mut self) {
+        if !self.sensing_enabled {
+            return;
+        }
         self.missed_intents += 1;
         self.threshold = (self.threshold - THRESHOLD_STEP).max(THRESHOLD_MIN);
     }
@@ -521,6 +701,21 @@ impl<'a> SensingDaemon<'a> {
             "状态：{:?}，唤醒阈值：{:.2}\n",
             self.state, self.threshold
         ));
+        out.push_str(&format!(
+            "感知开关：{}，指示灯：{}\n",
+            if self.sensing_enabled { "开启" } else { "已关闭（一键关闭）" },
+            match self.indicator() {
+                Indicator::Lit => "亮",
+                Indicator::Dark => "灭",
+            }
+        ));
+        if let Some(d) = self.degradation() {
+            out.push_str(&format!(
+                "降级：停用 {}；回退：{}\n",
+                d.disabled_capabilities.join("、"),
+                d.fallback
+            ));
+        }
         out.push_str(&format!(
             "能量：{:.2} mWh（预算剩余：{}）\n",
             self.energy_mwh(),
@@ -890,5 +1085,154 @@ mod tests {
         for key in ["常驻感知", "唤醒阈值", "能量", "占空比", "误唤醒率", "漏掉的意图"] {
             assert!(text.contains(key), "missing {key} in:\n{text}");
         }
+    }
+
+    // -- 可见开关（第 19 章） -------------------------------------------
+
+    #[test]
+    fn switch_defaults_on_and_indicator_is_lit() {
+        let f = Fixture::new();
+        let d = f.daemon(vec![voice_rule()], None);
+        assert!(d.sensing_enabled());
+        assert_eq!(d.state(), PowerState::Listening);
+        assert_eq!(d.indicator(), Indicator::Lit);
+        assert_eq!(d.degradation(), None);
+        assert_eq!(d.switch_toggles(), 0);
+    }
+
+    #[test]
+    fn switch_off_powers_down_and_blocks_events() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule(), motion_rule()], None);
+        d.set_sensing_enabled(false);
+        assert!(!d.sensing_enabled());
+        assert_eq!(d.state(), PowerState::Off);
+        assert_eq!(d.state().power_mw(), 0.0);
+        assert_eq!(d.indicator(), Indicator::Dark);
+        assert_eq!(d.switch_toggles(), 1);
+        // 事件直接被拦：不唤醒、不计传感器能量、不碰规则。
+        let before = d.energy_mwh();
+        let ev = event(SensorKind::VoiceKeyword, 0.9, 10);
+        assert_eq!(
+            d.on_event(&ev),
+            WakeDecision::StayAsleep { reason: StayAsleepReason::SensingDisabled }
+        );
+        assert_eq!(d.wakes(), 0);
+        assert_eq!(d.energy_mwh(), before);
+    }
+
+    #[test]
+    fn switch_on_restores_listening_and_keeps_rules_and_threshold() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        d.set_sensing_enabled(false);
+        assert_eq!(d.threshold(), 0.5);
+        d.set_sensing_enabled(true);
+        assert!(d.sensing_enabled());
+        assert_eq!(d.state(), PowerState::Listening);
+        assert_eq!(d.indicator(), Indicator::Lit);
+        assert_eq!(d.degradation(), None);
+        assert_eq!(d.switch_toggles(), 2);
+        // 规则与阈值原样保留：同一事件仍能唤醒。
+        let ev = event(SensorKind::VoiceKeyword, 0.9, 10);
+        assert!(matches!(d.on_event(&ev), WakeDecision::Wake { .. }));
+    }
+
+    #[test]
+    fn state_changes_are_noops_while_disabled() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        d.set_sensing_enabled(false);
+        d.enter_deep_sleep();
+        d.enter_listening();
+        d.go_back_to_sleep();
+        // 开关拥有状态：三种切换都不能把感知偷偷打开。
+        assert_eq!(d.state(), PowerState::Off);
+        assert_eq!(d.indicator(), Indicator::Dark);
+        assert!(!d.sensing_enabled());
+    }
+
+    #[test]
+    fn degradation_report_only_exists_while_disabled() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule(), motion_rule()], None);
+        assert_eq!(d.degradation(), None);
+        d.set_sensing_enabled(false);
+        let deg = d.degradation().expect("degradation while disabled");
+        assert!(deg.disabled_capabilities.iter().any(|c| c.contains("唤醒词")));
+        assert!(deg.disabled_capabilities.iter().any(|c| c.contains("动作")));
+        assert!(deg.disabled_capabilities.iter().any(|c| c.contains("主动意图感知")));
+        assert_eq!(deg.fallback, "仅手动唤醒可用");
+        d.set_sensing_enabled(true);
+        assert_eq!(d.degradation(), None);
+    }
+
+    #[test]
+    fn raw_data_export_is_always_refused() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        // 开启时：原始数据不出设备。
+        assert_eq!(d.authorize_raw_export(), Err(RawExportDenied));
+        // 关闭时同样拒绝：开关管的是感知，不是出口。
+        d.set_sensing_enabled(false);
+        assert_eq!(d.authorize_raw_export(), Err(RawExportDenied));
+    }
+
+    #[test]
+    fn calibration_frozen_while_disabled() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        d.set_sensing_enabled(false);
+        // 关闭期间的手动唤醒是预期回退，不是漏意图的证据。
+        d.report_missed_intent();
+        assert_eq!(d.threshold(), 0.5);
+        assert_eq!(d.missed_intents(), 0);
+        // 关闭期间也不可能有唤醒结果可上报。
+        for _ in 0..CALIBRATION_MIN_SAMPLES {
+            d.report_wake_outcome(false);
+        }
+        assert_eq!(d.threshold(), 0.5);
+        assert_eq!(d.false_wakes(), 0);
+    }
+
+    #[test]
+    fn disabled_time_draws_no_energy() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        d.set_sensing_enabled(false);
+        f.clock.advance(3_600_000); // 关闭 1 小时
+        d.sync();
+        assert_eq!(d.energy_mwh(), 0.0);
+        assert_eq!(d.total_disabled_ms(), 3_600_000);
+        d.set_sensing_enabled(true);
+        assert_eq!(d.total_disabled_ms(), 3_600_000);
+    }
+
+    #[test]
+    fn repeated_switch_to_same_position_is_a_noop() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        d.set_sensing_enabled(true); // 已是开启
+        assert_eq!(d.switch_toggles(), 0);
+        d.set_sensing_enabled(false);
+        d.set_sensing_enabled(false); // 已是关闭
+        assert_eq!(d.switch_toggles(), 1);
+        assert_eq!(d.state(), PowerState::Off);
+    }
+
+    #[test]
+    fn render_shows_switch_indicator_and_degradation() {
+        let f = Fixture::new();
+        let mut d = f.daemon(vec![voice_rule()], None);
+        let on_text = d.render();
+        assert!(on_text.contains("感知开关：开启"), "missing switch line:\n{on_text}");
+        assert!(on_text.contains("指示灯：亮"), "missing indicator line:\n{on_text}");
+        assert!(!on_text.contains("降级："), "no degradation while enabled:\n{on_text}");
+        d.set_sensing_enabled(false);
+        let off_text = d.render();
+        assert!(off_text.contains("感知开关：已关闭"), "missing off line:\n{off_text}");
+        assert!(off_text.contains("指示灯：灭"), "missing dark indicator:\n{off_text}");
+        assert!(off_text.contains("降级："), "missing degradation line:\n{off_text}");
+        assert!(off_text.contains("仅手动唤醒可用"), "missing fallback:\n{off_text}");
     }
 }
