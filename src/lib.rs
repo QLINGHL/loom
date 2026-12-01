@@ -51,6 +51,7 @@ pub mod typesys;
 pub mod validation;
 pub mod version_vector;
 pub mod watchdog;
+pub mod watchdog_ladder;
 pub mod worldcache;
 
 use std::cell::Cell;
