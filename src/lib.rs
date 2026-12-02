@@ -31,6 +31,7 @@ pub mod injection;
 pub mod intent;
 pub mod interop;
 pub mod kernel;
+pub mod kernel_objects;
 pub mod macro_ecology;
 pub mod memory;
 pub mod metrics;
