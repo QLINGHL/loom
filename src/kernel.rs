@@ -3,7 +3,9 @@
 //! type checker's signatures, the memory store, the transaction manager,
 //! per-agent quota groups, the trust scheduler, the safety monitor
 //! (latching e-stop, doc ch. 24) with the decision trace it records
-//! safety events into — and the append-only, hash-chained action ledger
+//! safety events into — the reality cache (doc ch. 11), which `act()`
+//! consults for pure-read tools at the level their manifest declares —
+//! and the append-only, hash-chained action ledger
 //! that makes every decision replayable.
 //!
 //! The ten primitives of doc ch. 8 map to methods:
@@ -16,7 +18,9 @@
 //! held, never dispatched, and no capability use is consumed), verifies
 //! the capability (signature, lease, revocation, deny rules, use
 //! count), checks the capability covers the step, enforces the speculation
-//! barrier, charges the side-effect quota, and only then dispatches —
+//! barrier, serves pure-read tools from the reality cache at their
+//! manifest's consistency level (a hit never invokes the tool),
+//! charges the side-effect quota, and only then dispatches —
 //! through the registry, which re-checks the capability a second time
 //! (defense in depth). Irreversible effects are staged for the cooling-off
 //! window instead of dispatched. The commit-time release of staged steps
@@ -36,6 +40,7 @@ use crate::tools::{Tool, ToolError, ToolRegistry};
 use crate::trace::DecisionTrace;
 use crate::transactions::{compensation_status, AppliedStep, CompStatus, StagedStep, TxnError, TxnManager, TxnState};
 use crate::typesys::{derive_risk, Compensability, Condition, Effect, Facts, Predicate, Risk, TypeChecker};
+use crate::worldcache::{ChangeOutcome, WorldCache};
 use crate::{Clock, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -262,6 +267,10 @@ pub struct Kernel {
     /// any physical dispatch. The kernel's own [`DecisionTrace`] is what
     /// the monitor records trigger/reset events into.
     safety: SafetyMonitor,
+    /// Reality cache (doc ch. 11): coherence for the outside world.
+    /// `act()` serves pure-read tools from it at the consistency level
+    /// their own manifest declares, and push invalidations land here.
+    world_cache: WorldCache,
     trace: DecisionTrace,
     next_physical_id: u64,
     held_acts: HashMap<u64, HeldAct>,
@@ -289,6 +298,7 @@ impl Kernel {
             watches: Vec::new(),
             staged_caps: HashMap::new(),
             safety: SafetyMonitor::new(),
+            world_cache: WorldCache::new(),
             trace: DecisionTrace::new(),
             next_physical_id: 1,
             held_acts: HashMap::new(),
@@ -556,6 +566,39 @@ impl Kernel {
         &self.safety
     }
 
+    // -- Reality cache (doc ch. 11) ----------------------------------------
+
+    /// The reality cache, for inspection (entry states, versions).
+    pub fn world_cache(&self) -> &WorldCache {
+        &self.world_cache
+    }
+
+    /// Mutable view of the reality cache — e.g. to record a local write
+    /// (`write_local`) whose acknowledgement arrives out of band.
+    pub fn world_cache_mut(&mut self) -> &mut WorldCache {
+        &mut self.world_cache
+    }
+
+    /// A push invalidation from the world (doc ch. 11's best
+    /// invalidation source): `tool` + `resource` name the cached entry,
+    /// `remote` is the world's new value. An entry holding an
+    /// unacknowledged local write becomes a conflict, recorded for a
+    /// human `yield` — never auto-merged.
+    pub fn world_invalidate(
+        &mut self,
+        tool: &str,
+        resource: &str,
+        remote: Value,
+    ) -> ChangeOutcome {
+        let key = format!("{tool}:{resource}");
+        self.world_cache.external_change(&key, remote)
+    }
+
+    /// Unresolved reality conflicts awaiting a human decision.
+    pub fn world_conflicts(&self) -> &[(String, Value, Value)] {
+        self.world_cache.conflicts()
+    }
+
     /// The kernel's decision trace, which the safety monitor records
     /// e-stop trigger/reset events into (auditable, hash-chained).
     pub fn decision_trace(&self) -> &DecisionTrace {
@@ -776,9 +819,41 @@ impl Kernel {
             return Ok(Value::text("pending:cooling-off"));
         }
 
+        // Reality cache (doc ch. 11): pure-read tools are served from
+        // the cache at the consistency level their own manifest
+        // declares — the caller never supplies a level, so it cannot
+        // weaken it. A hit returns without invoking the tool. The
+        // capability was still verified and consumed above: it gates
+        // access to the world state, the cache only avoids re-fetching
+        // it. No transaction step is recorded: a cache hit applies no
+        // effect, so there is nothing to replay or compensate; the
+        // ledger still notes the act.
+        let cache_key = format!("{tool}:{resource}");
+        let read_only = !manifest.has_side_effects();
+        if read_only {
+            let now = self.clock.now_ms();
+            if let Some(hit) = self.world_cache.cached(&cache_key, manifest.consistency, now) {
+                self.log(
+                    agent,
+                    LedgerKind::Act,
+                    Some(tool),
+                    Some(resource),
+                    Some(cap),
+                    Some(txn),
+                    format!("reality-cache hit ({:?}), tool not invoked", hit.state),
+                );
+                return Ok(hit.value);
+            }
+        }
+
         // Dispatch (the registry re-verifies the capability: defense in depth).
         let result = self.registry.invoke(tool, cap, resource, &args)?;
         let now = self.clock.now_ms();
+        if read_only {
+            // Fresh fetch for a pure-read tool: cache it at the
+            // manifest's level (`store` is a no-op for Strong).
+            self.world_cache.store(&cache_key, result.clone(), manifest.consistency, now);
+        }
         self.txns.record_step(
             txn,
             AppliedStep {
@@ -1191,6 +1266,106 @@ mod tests {
         }
     }
 
+    /// A read-only tool with an Eventual manifest. Its result changes
+    /// on every real invocation, so a test can tell a cache hit (same
+    /// value) from a re-fetch (new value) without reaching into the
+    /// registry.
+    struct WeatherTool {
+        manifest: crate::tools::ToolManifest,
+        calls: u32,
+    }
+    impl WeatherTool {
+        fn new() -> Self {
+            WeatherTool {
+                manifest: crate::tools::ToolManifest::new(
+                    "weather.read",
+                    "Read the weather.",
+                    &[Effect::Read],
+                    Consistency::Eventual { ttl_ms: 600_000 },
+                    Compensability::Full,
+                ),
+                calls: 0,
+            }
+        }
+    }
+    impl Tool for WeatherTool {
+        fn manifest(&self) -> &crate::tools::ToolManifest {
+            &self.manifest
+        }
+        fn manifest_mut(&mut self) -> &mut crate::tools::ToolManifest {
+            &mut self.manifest
+        }
+        fn invoke(&mut self, _args: &Value) -> Result<Value, ToolError> {
+            self.calls += 1;
+            Ok(Value::text(format!("sunny#{}", self.calls)))
+        }
+    }
+
+    /// A read-only tool with a Strong manifest: balances are never
+    /// cached, so every act must re-invoke it.
+    struct BalanceTool {
+        manifest: crate::tools::ToolManifest,
+        calls: u32,
+    }
+    impl BalanceTool {
+        fn new() -> Self {
+            BalanceTool {
+                manifest: crate::tools::ToolManifest::new(
+                    "bank.balance",
+                    "Read the account balance.",
+                    &[Effect::Read],
+                    Consistency::Strong,
+                    Compensability::Full,
+                ),
+                calls: 0,
+            }
+        }
+    }
+    impl Tool for BalanceTool {
+        fn manifest(&self) -> &crate::tools::ToolManifest {
+            &self.manifest
+        }
+        fn manifest_mut(&mut self) -> &mut crate::tools::ToolManifest {
+            &mut self.manifest
+        }
+        fn invoke(&mut self, _args: &Value) -> Result<Value, ToolError> {
+            self.calls += 1;
+            Ok(Value::text(format!("bal#{}", self.calls)))
+        }
+    }
+
+    /// A read-only tool with a Causal manifest: read-your-writes, no TTL.
+    struct CalReadTool {
+        manifest: crate::tools::ToolManifest,
+        calls: u32,
+    }
+    impl CalReadTool {
+        fn new() -> Self {
+            CalReadTool {
+                manifest: crate::tools::ToolManifest::new(
+                    "cal.read",
+                    "Read the calendar.",
+                    &[Effect::Read],
+                    Consistency::Causal,
+                    Compensability::Full,
+                ),
+                calls: 0,
+            }
+        }
+    }
+    impl Tool for CalReadTool {
+        fn manifest(&self) -> &crate::tools::ToolManifest {
+            &self.manifest
+        }
+        fn manifest_mut(&mut self) -> &mut crate::tools::ToolManifest {
+            &mut self.manifest
+        }
+        fn invoke(&mut self, _args: &Value) -> Result<Value, ToolError> {
+            self.calls += 1;
+            Ok(Value::text(format!("free#{}", self.calls)))
+        }
+    }
+
     fn setup() -> (Kernel, Rc<ManualClock>) {
         let clock = Rc::new(ManualClock::new(1_000_000));
         let mut k = Kernel::new(b"kernel-secret".to_vec(), clock.clone());
@@ -1198,10 +1373,16 @@ mod tests {
         k.register_tool(Box::new(BankTool::new()));
         k.register_tool(Box::new(ArmTool::new()));
         k.register_tool(Box::new(DriveTool::new()));
+        k.register_tool(Box::new(WeatherTool::new()));
+        k.register_tool(Box::new(BalanceTool::new()));
+        k.register_tool(Box::new(CalReadTool::new()));
         k.approve_tool("cal.write").unwrap();
         k.approve_tool("bank.transfer").unwrap();
         k.approve_tool("arm.move").unwrap();
         k.approve_tool("chassis.drive").unwrap();
+        k.approve_tool("weather.read").unwrap();
+        k.approve_tool("bank.balance").unwrap();
+        k.approve_tool("cal.read").unwrap();
         (k, clock)
     }
 
@@ -1215,6 +1396,14 @@ mod tests {
     fn cal_cap(k: &mut Kernel, agent: &str) -> Capability {
         k.cap_request(agent, Scope::new("cal.write", &["calendar"], &[Effect::Write]), 600_000)
             .unwrap()
+    }
+
+    fn read_cap(k: &mut Kernel, tool: &str, resource: &str) -> Capability {
+        k.cap_request("agent", Scope::new(tool, &[resource], &[Effect::Read]), 600_000).unwrap()
+    }
+
+    fn read_opts() -> ActOptions {
+        ActOptions { why: "read world state".into(), ..Default::default() }
     }
 
     fn arm_cap(k: &mut Kernel, agent: &str) -> Capability {
@@ -1297,6 +1486,88 @@ mod tests {
         k.txn_commit("agent", txn, false).unwrap();
         let plan_len = k.replay(txn).iter().filter(|e| e.kind == LedgerKind::Act).count();
         assert_eq!(plan_len, 2, "one real act + one replay note in the ledger");
+    }
+
+    #[test]
+    fn eventual_read_served_from_cache_then_refetched_after_ttl() {
+        let (mut k, clock) = setup();
+        trust_up(&mut k, "agent");
+        let cap = read_cap(&mut k, "weather.read", "today");
+        let txn = k.txn_begin("agent", vec![]);
+        let first =
+            k.act("agent", txn, &cap, "weather.read", "today", Value::Null, read_opts()).unwrap();
+        assert_eq!(first, Value::text("sunny#1"));
+        let second =
+            k.act("agent", txn, &cap, "weather.read", "today", Value::Null, read_opts()).unwrap();
+        assert_eq!(second, Value::text("sunny#1"), "cache hit: the tool was not invoked again");
+        clock.advance(600_000); // TTL expired (the old cap expired too: re-issue)
+        let cap = read_cap(&mut k, "weather.read", "today");
+        let third =
+            k.act("agent", txn, &cap, "weather.read", "today", Value::Null, read_opts()).unwrap();
+        assert_eq!(third, Value::text("sunny#2"), "TTL expired: re-fetched from the world");
+    }
+
+    #[test]
+    fn strong_read_never_served_from_cache() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = read_cap(&mut k, "bank.balance", "acct");
+        let txn = k.txn_begin("agent", vec![]);
+        let first =
+            k.act("agent", txn, &cap, "bank.balance", "acct", Value::Null, read_opts()).unwrap();
+        let second =
+            k.act("agent", txn, &cap, "bank.balance", "acct", Value::Null, read_opts()).unwrap();
+        assert_eq!(first, Value::text("bal#1"));
+        assert_eq!(second, Value::text("bal#2"), "Strong re-reads the world every time");
+        assert_eq!(k.world_cache().state_of("bank.balance:acct"), None, "never stored");
+    }
+
+    #[test]
+    fn causal_read_served_from_cache() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = read_cap(&mut k, "cal.read", "calendar");
+        let txn = k.txn_begin("agent", vec![]);
+        let first =
+            k.act("agent", txn, &cap, "cal.read", "calendar", Value::Null, read_opts()).unwrap();
+        let second =
+            k.act("agent", txn, &cap, "cal.read", "calendar", Value::Null, read_opts()).unwrap();
+        assert_eq!(first, Value::text("free#1"));
+        assert_eq!(second, Value::text("free#1"), "Causal read hits the cache, no TTL");
+    }
+
+    #[test]
+    fn push_invalidation_forces_refetch() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = read_cap(&mut k, "weather.read", "today");
+        let txn = k.txn_begin("agent", vec![]);
+        let first =
+            k.act("agent", txn, &cap, "weather.read", "today", Value::Null, read_opts()).unwrap();
+        assert_eq!(first, Value::text("sunny#1"));
+        let outcome = k.world_invalidate("weather.read", "today", Value::text("storm"));
+        assert_eq!(outcome, ChangeOutcome::Invalidated);
+        let second =
+            k.act("agent", txn, &cap, "weather.read", "today", Value::Null, read_opts()).unwrap();
+        assert_eq!(second, Value::text("sunny#2"), "invalidated entry is re-fetched");
+    }
+
+    #[test]
+    fn conflict_from_local_write_surfaces_for_yield() {
+        let (mut k, _c) = setup();
+        // A local write is pending (M) for this key; the world moves too.
+        k.world_cache_mut()
+            .write_local("cal.read:calendar", Value::text("booked-by-me"), 1_000_000);
+        let outcome =
+            k.world_invalidate("cal.read", "calendar", Value::text("booked-by-them"));
+        assert!(
+            matches!(outcome, ChangeOutcome::Conflict { .. }),
+            "M + external change is a conflict, never an auto-merge"
+        );
+        assert_eq!(k.world_conflicts().len(), 1);
+        assert_eq!(k.world_conflicts()[0].0, "cal.read:calendar");
+        assert_eq!(k.world_conflicts()[0].1, Value::text("booked-by-me"));
+        assert_eq!(k.world_conflicts()[0].2, Value::text("booked-by-them"));
     }
 
     #[test]

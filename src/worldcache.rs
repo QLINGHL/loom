@@ -43,7 +43,7 @@ pub enum ReadSource {
     Refetch,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadOutcome {
     pub value: Value,
     pub source: ReadSource,
@@ -110,6 +110,69 @@ impl WorldCache {
             state: entry.state,
             stale_risk: entry.state == CacheState::S,
         }
+    }
+
+    /// Peek without fetching: `Some(outcome)` when the entry may serve a
+    /// read at `consistency` right now, `None` when the caller must
+    /// re-read the world. Pure: never fetches, never mutates. The
+    /// kernel calls this with the level from the tool's own manifest,
+    /// so no caller can weaken it (doc ch. 11: the level is declared
+    /// by the tool, never chosen by the caller).
+    pub fn cached(
+        &self,
+        key: &str,
+        consistency: Consistency,
+        now_ms: u64,
+    ) -> Option<ReadOutcome> {
+        let entry = self.entries.get(key)?;
+        match consistency {
+            // Caching is forbidden: never serve, even when an entry exists
+            // (a previous read of the same key under another level may
+            // have stored one).
+            Consistency::Strong => None,
+            Consistency::BestEffort => {
+                if entry.state == CacheState::I { None } else { Some(self.hit(entry)) }
+            }
+            Consistency::Eventual { ttl_ms } => {
+                if entry.state != CacheState::I
+                    && now_ms.saturating_sub(entry.fetched_ms) < ttl_ms
+                {
+                    Some(self.hit(entry))
+                } else {
+                    None
+                }
+            }
+            Consistency::Causal => {
+                if entry.state != CacheState::I { Some(self.hit(entry)) } else { None }
+            }
+        }
+    }
+
+    /// Store a freshly fetched value as E. A no-op for Strong (payments
+    /// and balances are never cached, even by accident) and for entries
+    /// in M: a pending local write must not be clobbered by a fetch —
+    /// read-your-writes outranks the fetched value until the server
+    /// acks or a human resolves the conflict.
+    pub fn store(
+        &mut self,
+        key: &str,
+        value: Value,
+        consistency: Consistency,
+        now_ms: u64,
+    ) {
+        if matches!(consistency, Consistency::Strong) {
+            return;
+        }
+        if let Some(e) = self.entries.get(key) {
+            if e.state == CacheState::M {
+                return;
+            }
+        }
+        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+        self.entries.insert(
+            key.to_string(),
+            CacheEntry { value, state: CacheState::E, version, fetched_ms: now_ms },
+        );
     }
 
     /// Read `key` under the tool-declared consistency level. `fetcher`
@@ -341,6 +404,51 @@ mod tests {
         cache.mark_shared("battery");
         let r = cache.read("battery", Consistency::BestEffort, 999_999, &mut fetcher_with("81%"));
         assert_eq!(r.source, ReadSource::Cache);
+    }
+
+    #[test]
+    fn store_is_a_noop_for_strong_even_when_an_entry_exists() {
+        let mut cache = WorldCache::new();
+        // An Eventual read of the same key stored a value first.
+        cache.store("balance", Value::int(100), Consistency::Eventual { ttl_ms: 600_000 }, 0);
+        assert_eq!(cache.state_of("balance"), Some(CacheState::E));
+        // A Strong store must not touch it, and a Strong peek never hits.
+        cache.store("balance", Value::int(999), Consistency::Strong, 1);
+        assert_eq!(cache.cached("balance", Consistency::Strong, 2), None);
+        let r = cache.read("balance", Consistency::Strong, 2, &mut fetcher_with("fresh"));
+        assert_eq!(r.value, Value::text("fresh"));
+    }
+
+    #[test]
+    fn cached_serves_eventual_within_ttl_and_misses_after() {
+        let mut cache = WorldCache::new();
+        let level = Consistency::Eventual { ttl_ms: 600_000 };
+        cache.store("weather", Value::text("sunny"), level, 0);
+        let hit = cache.cached("weather", level, 599_999).expect("within TTL");
+        assert_eq!(hit.source, ReadSource::Cache);
+        assert_eq!(hit.value, Value::text("sunny"));
+        assert_eq!(cache.cached("weather", level, 600_000), None, "TTL expired");
+    }
+
+    #[test]
+    fn cached_never_serves_invalid() {
+        let mut cache = WorldCache::new();
+        cache.store("k", Value::text("v1"), Consistency::Causal, 0);
+        assert!(cache.cached("k", Consistency::Causal, 1).is_some());
+        cache.external_change("k", Value::text("v2"));
+        assert_eq!(cache.state_of("k"), Some(CacheState::I));
+        assert_eq!(cache.cached("k", Consistency::Causal, 2), None);
+    }
+
+    #[test]
+    fn store_never_clobbers_a_pending_local_write() {
+        let mut cache = WorldCache::new();
+        cache.write_local("k", Value::text("mine"), 0);
+        assert_eq!(cache.state_of("k"), Some(CacheState::M));
+        cache.store("k", Value::text("fetched"), Consistency::Causal, 1);
+        assert_eq!(cache.state_of("k"), Some(CacheState::M));
+        let hit = cache.cached("k", Consistency::Causal, 2).expect("M serves reads");
+        assert_eq!(hit.value, Value::text("mine"), "read-your-writes survives the fetch");
     }
 
     #[test]
