@@ -48,6 +48,7 @@ pub mod tools;
 pub mod trace;
 pub mod transactions;
 pub mod trust;
+pub mod trust_sched;
 pub mod typesys;
 pub mod validation;
 pub mod version_vector;
