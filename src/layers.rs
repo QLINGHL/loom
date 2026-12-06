@@ -229,6 +229,7 @@ pub const MODULE_LAYERS: &[(&str, Layer)] = &[
     ("bridge", Layer::IntentInteraction),
     ("disclosure", Layer::IntentInteraction),
     ("genui", Layer::IntentInteraction),
+    ("robot_slice", Layer::IntentInteraction),
     ("trust", Layer::IntentInteraction),
 ];
 
@@ -567,10 +568,10 @@ mod tests {
 
     #[test]
     fn every_module_registered_exactly_once() {
-        // 44 library modules (everything in src/*.rs except lib.rs).
+        // 45 library modules (everything in src/*.rs except lib.rs).
         // If this count drifts, a new module forgot to register — or a
         // deleted one is still listed.
-        assert_eq!(module_count(), 44);
+        assert_eq!(module_count(), 45);
         let mut names: Vec<&str> = MODULE_LAYERS.iter().map(|(n, _)| *n).collect();
         // Registry order is deterministic: grouped by layer bottom-up,
         // alphabetically sorted within each layer.
@@ -592,7 +593,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 44, "duplicate module in registry");
+        assert_eq!(names.len(), 45, "duplicate module in registry");
         // The modules the BACKLOG item names explicitly.
         assert_eq!(layer_of("kernel"), Some(Layer::Microkernel));
         assert_eq!(layer_of("capabilities"), Some(Layer::Microkernel));

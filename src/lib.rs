@@ -37,6 +37,7 @@ pub mod macro_ecology;
 pub mod memory;
 pub mod metrics;
 pub mod resources;
+pub mod robot_slice;
 pub mod runtime;
 pub mod safety;
 pub mod schedulers;
