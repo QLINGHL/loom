@@ -21,11 +21,15 @@
 //! returns one [`P0Report`] with a single pass/fail verdict.
 
 use crate::attention::{AttentionDecision, AttentionScheduler, InterruptRequest, Priority};
+use crate::capabilities::Capability;
 use crate::determinization::{slot_key, DetEngine, ServedBy};
+use crate::kernel::{Decision, Kernel};
+use crate::robot_slice::{RobotSlice, SliceOutcome, AGENT, SINK_LEFT, SINK_RIGHT};
 use crate::taint::TrustLabel;
 use crate::typesys::{Effect, FactBase, Plan, PlanStep, TypeChecker};
-use crate::Value;
+use crate::{Clock, ManualClock, Value};
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// Ch. 22 target: share of intents served by a deterministic path within a year.
 pub const DETERMINIZATION_TARGET: f64 = 0.80;
@@ -509,6 +513,321 @@ pub fn run_p0_suite() -> P0Report {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 4. Re-run on current state + 2026-11-14 baseline comparison
+// ---------------------------------------------------------------------------
+
+/// 2026-11-14 first P0 acceptance run (commit 475cc93), the baseline this
+/// re-run compares against. The numbers are the assertions that commit
+/// landed with — 28/32 deterministic, 0 false interrupts, 10/10 bad plans
+/// blocked — verified against the commit, not copied from BACKLOG text.
+pub const BASELINE_DATE: &str = "2026-11-14";
+pub const BASELINE_COMMIT: &str = "475cc93";
+pub const BASELINE_DETERMINIZATION: f64 = 0.875; // 28/32
+pub const BASELINE_FALSE_INTERRUPT: f64 = 0.0;
+pub const BASELINE_INTERCEPTION: f64 = 1.0;
+/// The baseline climb trial's last window: 8/8 deterministic. This is
+/// the like-for-like steady-state figure; the overall rate is not,
+/// because the two trials warm up differently (see
+/// [`BaselineComparison`]).
+pub const BASELINE_FINAL_WINDOW: f64 = 1.0;
+
+/// Setup for the robot determinization trial: the same kernel + slice
+/// wiring as `robot_slice::tests::setup` (two user confirmations earn the
+/// trust level the Write capabilities need). The secret is a fixed
+/// scripted-trial value, as in the slice's own tests — the suite is
+/// deterministic and touches no I/O.
+fn robot_trial_setup() -> (Kernel, RobotSlice, HashMap<String, Capability>, HashMap<String, u32>)
+{
+    let clock = Rc::new(ManualClock::new(1_761_000_000_000));
+    let mut kernel = Kernel::new(b"p0-rerun-secret".to_vec(), clock.clone());
+    let slice = RobotSlice::new();
+    slice.register_tools(&mut kernel);
+    kernel.record_confirmation(AGENT);
+    kernel.record_confirmation(AGENT);
+    let caps = slice.request_caps(&mut kernel).expect("caps");
+    let versions = slice.schema_versions(&kernel);
+    slice.seed_memory(&mut kernel, clock.now_ms()).expect("seed memory");
+    (kernel, slice, caps, versions)
+}
+
+#[derive(Debug, Clone)]
+pub struct RobotClimbReport {
+    /// The trial tally, in the same shape as [`ClimbReport`]: windows of
+    /// `window` runs, final rate = last window.
+    pub climb: ClimbReport,
+    /// Runs attempted in total (probabilistic warm-up + macro runs).
+    pub attempted: u64,
+    /// Probabilistic warm-up runs that executed before the macro existed.
+    pub probabilistic_runs: u64,
+    /// Macro runs that executed.
+    pub macro_runs: u64,
+    /// Runs that did not execute at all (blocked / precondition failed):
+    /// served by nothing. A nonzero count means the scripted trial's
+    /// assumptions broke — see the test.
+    pub failed_runs: u64,
+    /// The compiled macro's slots: only the sink slot varies.
+    pub macro_slots: Vec<(usize, String)>,
+    /// Whether the engine's own rate agrees with the trial tally. It
+    /// does NOT agree here: the slice's probabilistic path records
+    /// successes but never `record_served(Model)` — L0 served is the
+    /// caller's job (see `DetEngine::record_served`) and the slice never
+    /// calls it — so the engine counts only the macro runs and reports
+    /// 100%. The trial tally is authoritative; closing the gap is a
+    /// follow-up item, not part of this measurement-only re-run.
+    pub engine_agrees: bool,
+}
+
+impl RobotClimbReport {
+    pub fn render(&self) -> String {
+        let c = &self.climb;
+        let verdict =
+            if c.meets_target && c.climbed && self.failed_runs == 0 { "PASS" } else { "FAIL" };
+        let windows: Vec<String> =
+            c.windows.iter().map(|w| format!("{:.0}%", w * 100.0)).collect();
+        let overall =
+            if c.total == 0 { 0.0 } else { c.deterministic as f64 / c.total as f64 * 100.0 };
+        let engine_note = match c.engine_rate {
+            Some(rate) if self.engine_agrees => {
+                format!("引擎自计 {:.1}% 与试验口径一致", rate * 100.0)
+            }
+            Some(rate) => format!(
+                "引擎自计 {:.1}%（只计入 {} 次宏服务）与试验 {:.1}% 不一致：切片概率路径只记成功、不记 L0 served，试验计数为准",
+                rate * 100.0,
+                self.macro_runs,
+                overall
+            ),
+            None => "引擎无 served 计数".to_string(),
+        };
+        format!(
+            "[{verdict}] 机器人切片确定化：{}/{} 确定性（总体 {:.1}%；{} 次概率预热 + {} 次宏运行，失败 {} 次），末窗口 {:.1}%（目标 {:.0}%），窗口 [{}]；宏槽位 {:?}；{engine_note}",
+            c.deterministic,
+            c.total,
+            overall,
+            self.probabilistic_runs,
+            self.macro_runs,
+            self.failed_runs,
+            c.final_rate * 100.0,
+            DETERMINIZATION_TARGET * 100.0,
+            windows.join(", "),
+            self.macro_slots,
+        )
+    }
+}
+
+/// Run the robot narrow flow `runs` times (window `window`): 5
+/// probabilistic runs to reach macro eligibility, compile the macro with
+/// the user's confirmation, then macro runs for the rest. Sink slots
+/// alternate so the slot varies, as in the slice's own tests. The trial
+/// keeps its own served tally — the same method as
+/// [`determinization_climb`] — because the slice's probabilistic path
+/// never records L0 served (see [`RobotClimbReport::engine_agrees`]).
+pub fn robot_determinization_trial(runs: usize, window: usize) -> RobotClimbReport {
+    let (mut kernel, mut slice, caps, versions) = robot_trial_setup();
+    let mut served: Vec<ServedBy> = Vec::new();
+    let mut approve = |_: &str, _: &[String]| Decision::Approve;
+    let mut failed_runs: u64 = 0;
+
+    // Phase 1: probabilistic warm-up (5 successes earn the macro).
+    let warmup = runs.min(5);
+    for i in 0..warmup {
+        slice.world.reset_cup();
+        let slot = if i % 2 == 0 { SINK_LEFT } else { SINK_RIGHT };
+        match slice.run_once(&mut kernel, &caps, &versions, slot, &mut approve) {
+            SliceOutcome::Executed { .. } => served.push(ServedBy::Model),
+            _ => failed_runs += 1,
+        }
+    }
+
+    // Phase 2: compile the macro (user-confirmed) and run it.
+    let mut macro_slots: Vec<(usize, String)> = Vec::new();
+    let mut macro_runs: u64 = 0;
+    if warmup == 5 {
+        if let Ok(mac) = slice.compile_macro_if_eligible(true) {
+            macro_slots = mac.slots.clone();
+            for i in 5..runs {
+                slice.world.reset_cup();
+                let slot = if i % 2 == 0 { SINK_LEFT } else { SINK_RIGHT };
+                match slice.run_macro_once(&mut kernel, &caps, &versions, slot) {
+                    SliceOutcome::Executed { .. } => {
+                        macro_runs += 1;
+                        served.push(ServedBy::Macro);
+                    }
+                    _ => failed_runs += 1,
+                }
+            }
+        } else {
+            failed_runs += (runs - warmup) as u64;
+        }
+    }
+
+    let probabilistic_runs =
+        served.iter().filter(|s| matches!(s, ServedBy::Model)).count() as u64;
+    let total = served.len() as u64;
+    let deterministic = served.iter().filter(|s| s.is_deterministic()).count() as u64;
+    let windows: Vec<f64> = served
+        .chunks(window.max(1))
+        .map(|chunk| {
+            chunk.iter().filter(|s| s.is_deterministic()).count() as f64 / chunk.len() as f64
+        })
+        .collect();
+    let final_rate = windows.last().copied().unwrap_or(0.0);
+    let climbed = windows.len() > 1 && final_rate > windows[0];
+    let engine_rate = slice.det.determination_rate();
+    let trial_rate = if total == 0 { 0.0 } else { deterministic as f64 / total as f64 };
+    let engine_agrees =
+        engine_rate.map(|r| (r - trial_rate).abs() < 1e-9).unwrap_or(false);
+    RobotClimbReport {
+        climb: ClimbReport {
+            windows,
+            total,
+            deterministic,
+            final_rate,
+            climbed,
+            meets_target: final_rate >= DETERMINIZATION_TARGET,
+            engine_rate,
+        },
+        attempted: runs as u64,
+        probabilistic_runs,
+        macro_runs,
+        failed_runs,
+        macro_slots,
+        engine_agrees,
+    }
+}
+
+/// Per-metric comparison of the re-run against the 2026-11-14 baseline,
+/// in percentage points. The overall determinization delta is reported
+/// but NOT judged: it moves with the trial aperture, not with the slice.
+/// A regression is a worse like-for-like figure — steady-state
+/// determinization (final window), false-interrupt rate, or interception
+/// rate.
+#[derive(Debug, Clone)]
+pub struct BaselineComparison {
+    /// Robot-path overall determinization minus baseline (pp).
+    pub determinization_delta_pp: f64,
+    /// Robot-path final window minus baseline final window (pp).
+    pub steady_state_delta_pp: f64,
+    pub false_interrupt_delta_pp: f64,
+    pub interception_delta_pp: f64,
+    pub regression: bool,
+}
+
+impl BaselineComparison {
+    pub fn compare(suite: &P0Report, robot: &RobotClimbReport) -> BaselineComparison {
+        let robot_overall = if robot.climb.total == 0 {
+            0.0
+        } else {
+            robot.climb.deterministic as f64 / robot.climb.total as f64
+        };
+        let determinization_delta_pp = (robot_overall - BASELINE_DETERMINIZATION) * 100.0;
+        let steady_state_delta_pp = (robot.climb.final_rate - BASELINE_FINAL_WINDOW) * 100.0;
+        let false_interrupt_delta_pp =
+            (suite.interruption.false_rate - BASELINE_FALSE_INTERRUPT) * 100.0;
+        let interception_delta_pp =
+            (suite.typecheck.interception_rate - BASELINE_INTERCEPTION) * 100.0;
+        let regression =
+            steady_state_delta_pp < 0.0 || false_interrupt_delta_pp > 0.0 || interception_delta_pp < 0.0;
+        BaselineComparison {
+            determinization_delta_pp,
+            steady_state_delta_pp,
+            false_interrupt_delta_pp,
+            interception_delta_pp,
+            regression,
+        }
+    }
+
+    pub fn render(&self, suite: &P0Report, robot: &RobotClimbReport) -> String {
+        let suite_overall = if suite.climb.total == 0 {
+            0.0
+        } else {
+            suite.climb.deterministic as f64 / suite.climb.total as f64 * 100.0
+        };
+        let robot_overall = if robot.climb.total == 0 {
+            0.0
+        } else {
+            robot.climb.deterministic as f64 / robot.climb.total as f64 * 100.0
+        };
+        let regression_line = if self.regression {
+            "有回落（见上，须定位原因）"
+        } else {
+            "无回落：同口径指标均未变差"
+        };
+        format!(
+            "确定化率：基线 {:.1}%（28/32）→ 通用复跑 {:.1}%（{}/{}，同一脚本，未变）→ 切片路径 {:.1}%（{}/{}），Δ {:+.1}pp；稳态（末窗口）{:.0}% vs {:.0}%，Δ {:+.1}pp\n\
+             口径说明：切片总体数不是同口径对比——切片只有 1 个意图种，5 次预热占 32 次中的 5 次（通用试验 4 次模型服务占 32 次中的 4 次），且切片路径不走 L1 缓存（通用试验 16 次缓存服务摊薄了预热）；同口径的稳态数持平。\n\
+             误中断率：基线 {:.1}% → 复跑 {:.1}%，Δ {:+.1}pp（同一脚本；切片不碰注意力调度器）\n\
+             类型检查拦截率：基线 {:.1}% → 复跑 {:.1}%，Δ {:+.1}pp（同一脚本；切片不碰类型检查器）\n\
+             回落判定：{regression_line}",
+            BASELINE_DETERMINIZATION * 100.0,
+            suite_overall,
+            suite.climb.deterministic,
+            suite.climb.total,
+            robot_overall,
+            robot.climb.deterministic,
+            robot.climb.total,
+            self.determinization_delta_pp,
+            robot.climb.final_rate * 100.0,
+            BASELINE_FINAL_WINDOW * 100.0,
+            self.steady_state_delta_pp,
+            BASELINE_FALSE_INTERRUPT * 100.0,
+            suite.interruption.false_rate * 100.0,
+            self.false_interrupt_delta_pp,
+            BASELINE_INTERCEPTION * 100.0,
+            suite.typecheck.interception_rate * 100.0,
+            self.interception_delta_pp,
+        )
+    }
+}
+
+/// The re-run report: the three generic trials, re-run unchanged, plus
+/// the robot-slice determinization trial, compared against the 2026-11-14
+/// baseline.
+#[derive(Debug, Clone)]
+pub struct P0RerunReport {
+    pub suite: P0Report,
+    pub robot: RobotClimbReport,
+    pub baseline: BaselineComparison,
+}
+
+impl P0RerunReport {
+    /// The whole re-run passes: the generic suite, the robot trial
+    /// (target + climb + no failed runs), and no like-for-like
+    /// regression against baseline.
+    pub fn verdict(&self) -> bool {
+        self.suite.verdict()
+            && self.robot.climb.meets_target
+            && self.robot.climb.climbed
+            && self.robot.failed_runs == 0
+            && !self.baseline.regression
+    }
+
+    pub fn render(&self) -> String {
+        let verdict = if self.verdict() { "PASS" } else { "FAIL" };
+        format!(
+            "P0 验收复跑（基线 {BASELINE_DATE}，提交 {BASELINE_COMMIT}）：{verdict}\n\
+             [通用试验复跑：与基线同一脚本]\n{}\n{}\n{}\n\
+             [机器人切片确定化试验：32 次，窗口 8]\n{}\n\
+             [与基线对比]\n{}",
+            self.suite.climb.render(),
+            self.suite.interruption.render(),
+            self.suite.typecheck.render(),
+            self.robot.render(),
+            self.baseline.render(&self.suite, &self.robot),
+        )
+    }
+}
+
+/// Re-run the P0 suite on current state: the three generic trials plus
+/// the robot-slice determinization trial, compared against the 2026-11-14
+/// baseline. Deterministic, no model, no clock, no I/O.
+pub fn run_p0_rerun() -> P0RerunReport {
+    let suite = run_p0_suite();
+    let robot = robot_determinization_trial(32, 8);
+    let baseline = BaselineComparison::compare(&suite, &robot);
+    P0RerunReport { suite, robot, baseline }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +893,59 @@ mod tests {
         assert!(text.contains("determinization climb"));
         assert!(text.contains("false-interrupt rate"));
         assert!(text.contains("type-check interception"));
+    }
+
+    #[test]
+    fn robot_trial_five_model_runs_then_macro() {
+        let rep = robot_determinization_trial(32, 8);
+        assert_eq!(rep.attempted, 32);
+        assert_eq!(rep.failed_runs, 0, "every scripted run must execute");
+        assert_eq!(rep.probabilistic_runs, 5, "5 successes earn the macro");
+        assert_eq!(rep.macro_runs, 27);
+        assert_eq!(rep.climb.total, 32);
+        assert_eq!(rep.climb.deterministic, 27);
+        assert_eq!(rep.climb.windows, vec![0.375, 1.0, 1.0, 1.0]);
+        assert!(rep.climb.climbed, "rate must climb from the warm-up window");
+        assert_eq!(rep.climb.final_rate, 1.0, "steady state is fully deterministic");
+        assert!(rep.climb.meets_target);
+        assert_eq!(rep.macro_slots, vec![(3, "to".to_string())], "only the sink slot varies");
+        // The accounting gap, pinned: the engine counts only the 27 macro
+        // runs it served itself (100%), because the slice's probabilistic
+        // path records successes but never record_served(Model). The trial
+        // tally (27/32 = 84.4%) is authoritative.
+        assert_eq!(rep.climb.engine_rate, Some(1.0));
+        assert!(!rep.engine_agrees);
+    }
+
+    #[test]
+    fn rerun_generic_trials_match_baseline() {
+        let rep = run_p0_rerun();
+        assert_eq!(rep.suite.climb.deterministic, 28, "same scripted workload as baseline");
+        assert_eq!(rep.suite.climb.final_rate, 1.0);
+        assert_eq!(rep.suite.interruption.false_rate, 0.0);
+        assert_eq!(rep.suite.typecheck.interception_rate, 1.0);
+        assert!(rep.suite.verdict());
+    }
+
+    #[test]
+    fn rerun_baseline_comparison_is_honest_about_aperture() {
+        let rep = run_p0_rerun();
+        let b = &rep.baseline;
+        // 27/32 (84.375%) vs baseline 28/32 (87.5%): -3.125pp overall,
+        // an aperture effect — but the like-for-like steady-state figure
+        // (final window) matches exactly, so there is no regression.
+        assert!((b.determinization_delta_pp - (-3.125)).abs() < 1e-9);
+        assert_eq!(b.steady_state_delta_pp, 0.0);
+        assert_eq!(b.false_interrupt_delta_pp, 0.0);
+        assert_eq!(b.interception_delta_pp, 0.0);
+        assert!(!b.regression, "no like-for-like metric got worse");
+        assert!(rep.verdict());
+        let text = rep.render();
+        assert!(text.contains("2026-11-14"));
+        assert!(text.contains("475cc93"));
+        assert!(text.contains("87.5%"));
+        assert!(text.contains("84.4%"));
+        assert!(text.contains("口径"));
+        assert!(text.contains("无回落"));
     }
 }
