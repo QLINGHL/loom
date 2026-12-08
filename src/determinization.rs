@@ -323,7 +323,13 @@ impl DetEngine {
     /// [`DetEngine::lookup_cache`], L2 runs in [`DetEngine::run_macro`],
     /// L3 firings in [`DetEngine::fire_trigger`]); the L0 probabilistic
     /// path is the caller's responsibility — the model planned it, so
-    /// only the caller knows it happened.
+    /// only the caller knows it happened. Callers that do record it:
+    /// the robot slice, in `RobotSlice::execute_plan` (its single
+    /// probabilistic choke point), and the travel demo, once per
+    /// model-planned run. The executor deliberately does NOT record a
+    /// serving: it also executes L1-cache and macro plans, which the
+    /// engine already counts — recording there would count those runs
+    /// twice (see the `executor_does_not_record_a_serving_itself` test).
     pub fn record_served(&mut self, by: ServedBy) {
         match by {
             ServedBy::Model => self.served.l0_model += 1,

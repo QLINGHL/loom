@@ -9,7 +9,6 @@
 //! Closing vignettes: a latched e-stop parks the arm, and an untrusted
 //! instruction smuggled in through the scene is stopped at the yield.
 
-use loom::determinization::ServedBy;
 use loom::injection::{audit_plan, Evidence, PlanStep as AuditStep, UserIntent};
 use loom::kernel::{ActOptions, Decision, Kernel};
 use loom::robot_slice::{
@@ -85,7 +84,9 @@ fn main() {
             &mut decider,
         ) {
             SliceOutcome::Executed { txn } => {
-                slice.det.record_served(ServedBy::Model);
+                // L0 served is recorded inside `execute_plan` (the
+                // slice's probabilistic choke point) — recording here
+                // as well would count the same run twice.
                 model_calls += planner.model_calls();
                 println!(
                     "  执行完成（txn {txn} 已提交）；水杯现在 {}；模型调用累计 {model_calls}；确定化记录：成功 {} 次",

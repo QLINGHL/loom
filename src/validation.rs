@@ -569,12 +569,13 @@ pub struct RobotClimbReport {
     /// The compiled macro's slots: only the sink slot varies.
     pub macro_slots: Vec<(usize, String)>,
     /// Whether the engine's own rate agrees with the trial tally. It
-    /// does NOT agree here: the slice's probabilistic path records
-    /// successes but never `record_served(Model)` — L0 served is the
-    /// caller's job (see `DetEngine::record_served`) and the slice never
-    /// calls it — so the engine counts only the macro runs and reports
-    /// 100%. The trial tally is authoritative; closing the gap is a
-    /// follow-up item, not part of this measurement-only re-run.
+    /// agrees now: the slice's probabilistic path records L0 served in
+    /// `RobotSlice::execute_plan` (the 2026-12-08 fix for the gap this
+    /// re-run pinned on 2026-12-07 — the engine then counted only the
+    /// macro runs and reported 100%), so the engine counts 5 L0 + 27
+    /// L2 over the same 32 runs the trial tallies. The trial tally
+    /// stays as the cross-check; a future mismatch means the counting
+    /// drifted again.
     pub engine_agrees: bool,
 }
 
@@ -592,9 +593,8 @@ impl RobotClimbReport {
                 format!("引擎自计 {:.1}% 与试验口径一致", rate * 100.0)
             }
             Some(rate) => format!(
-                "引擎自计 {:.1}%（只计入 {} 次宏服务）与试验 {:.1}% 不一致：切片概率路径只记成功、不记 L0 served，试验计数为准",
+                "引擎自计 {:.1}% 与试验 {:.1}% 不一致：口径有缺口，试验计数为准",
                 rate * 100.0,
-                self.macro_runs,
                 overall
             ),
             None => "引擎无 served 计数".to_string(),
@@ -620,8 +620,10 @@ impl RobotClimbReport {
 /// the user's confirmation, then macro runs for the rest. Sink slots
 /// alternate so the slot varies, as in the slice's own tests. The trial
 /// keeps its own served tally — the same method as
-/// [`determinization_climb`] — because the slice's probabilistic path
-/// never records L0 served (see [`RobotClimbReport::engine_agrees`]).
+/// [`determinization_climb`] — as a cross-check on the engine's own
+/// counters: since 2026-12-08 the slice records L0 served in
+/// `RobotSlice::execute_plan`, so the two tallies must agree
+/// (`engine_agrees`).
 pub fn robot_determinization_trial(runs: usize, window: usize) -> RobotClimbReport {
     let (mut kernel, mut slice, caps, versions) = robot_trial_setup();
     let mut served: Vec<ServedBy> = Vec::new();
@@ -909,12 +911,13 @@ mod tests {
         assert_eq!(rep.climb.final_rate, 1.0, "steady state is fully deterministic");
         assert!(rep.climb.meets_target);
         assert_eq!(rep.macro_slots, vec![(3, "to".to_string())], "only the sink slot varies");
-        // The accounting gap, pinned: the engine counts only the 27 macro
-        // runs it served itself (100%), because the slice's probabilistic
-        // path records successes but never record_served(Model). The trial
-        // tally (27/32 = 84.4%) is authoritative.
-        assert_eq!(rep.climb.engine_rate, Some(1.0));
-        assert!(!rep.engine_agrees);
+        // The accounting gap from the 2026-12-07 re-run is closed: the
+        // slice's probabilistic path now records L0 served, so the
+        // engine counts 5 L0 + 27 L2 and agrees with the trial tally
+        // (27/32 = 84.4%), instead of counting only the 27 macro runs
+        // (100%).
+        assert_eq!(rep.climb.engine_rate, Some(27.0 / 32.0));
+        assert!(rep.engine_agrees);
     }
 
     #[test]

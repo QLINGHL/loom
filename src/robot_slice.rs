@@ -21,7 +21,7 @@
 //! real-time layer (doc ch. 24 P0 explicitly excludes it).
 
 use crate::capabilities::{Capability, Scope};
-use crate::determinization::{slot_key, CompileError, DetEngine, Macro, MacroError};
+use crate::determinization::{slot_key, CompileError, DetEngine, Macro, MacroError, ServedBy};
 use crate::genui::{ComponentKind, UiDescription, UiNode};
 use crate::kernel::{ActOptions, Decision, Kernel, KernelError};
 use crate::memory::{FactCategory, Provenance, Recall, SourceKind};
@@ -637,7 +637,18 @@ impl RobotSlice {
             decider,
             versions,
         ) {
-            ExecOutcome::Executed { txn } => SliceOutcome::Executed { txn },
+            ExecOutcome::Executed { txn } => {
+                // The probabilistic path served this intent: record the
+                // L0 serving here, at the slice's single probabilistic
+                // choke point. The executor deliberately does NOT record
+                // a serving — it also runs L1-cache plans (demo.rs runs
+                // 2–5) and macro plans, which the engine already counts
+                // itself; recording there would double-count those rungs.
+                // Macro runs go through `run_macro_once` instead, where
+                // `DetEngine::run_macro` records the L2 serving.
+                self.det.record_served(ServedBy::Model);
+                SliceOutcome::Executed { txn }
+            }
             ExecOutcome::Staged { txn } => SliceOutcome::Blocked {
                 reason: format!("unexpected staged txn {txn}: no irreversible steps in this plan"),
             },
@@ -936,6 +947,41 @@ mod tests {
         );
         assert_eq!(slice.world.grasp_calls(), 0, "the arm never moved");
         assert_eq!(slice.world.cup_location(), CUP_HOME);
+    }
+
+    #[test]
+    fn probabilistic_runs_count_as_l0_served_and_macro_runs_keep_engine_rate_honest() {
+        let (mut kernel, mut slice, caps, versions) = setup();
+        // A declined run serves nothing: no execution, no L0 count.
+        let outcome = slice.run_once(&mut kernel, &caps, &versions, SINK_LEFT, &mut deny);
+        assert_eq!(outcome, SliceOutcome::DeclinedByUser);
+        assert_eq!(slice.det.served_counts().total(), 0);
+        assert_eq!(slice.det.determination_rate(), None);
+
+        // Five probabilistic runs: each is one L0 serving, none of them
+        // deterministic — the engine rate is 0%, not "no data" and not
+        // 100% (the old gap: only macro runs were counted).
+        for slot in [SINK_LEFT, SINK_RIGHT, SINK_LEFT, SINK_RIGHT, SINK_LEFT] {
+            slice.world.reset_cup();
+            let outcome = slice.run_once(&mut kernel, &caps, &versions, slot, &mut approve);
+            assert!(matches!(outcome, SliceOutcome::Executed { .. }), "got {outcome:?}");
+        }
+        let counts = slice.det.served_counts();
+        assert_eq!(counts.l0_model, 5, "5 probabilistic runs are 5 L0 servings");
+        assert_eq!(counts.total(), 5);
+        assert_eq!(slice.det.determination_rate(), Some(0.0));
+
+        // One macro run: one L2 serving on top — engine rate 1/6, the
+        // same figure a trial tally computes (5 L0 + 1 L2).
+        let _mac = slice.compile_macro_if_eligible(true).expect("compile after 5 successes");
+        slice.world.reset_cup();
+        let outcome = slice.run_macro_once(&mut kernel, &caps, &versions, SINK_RIGHT);
+        assert!(matches!(outcome, SliceOutcome::Executed { .. }), "got {outcome:?}");
+        let counts = slice.det.served_counts();
+        assert_eq!(counts.l0_model, 5, "a macro run must not add an L0 serving");
+        assert_eq!(counts.l2_macro, 1);
+        assert_eq!(counts.total(), 6);
+        assert_eq!(slice.det.determination_rate(), Some(1.0 / 6.0));
     }
 
     #[test]

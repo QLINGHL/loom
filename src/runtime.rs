@@ -543,4 +543,56 @@ mod tests {
         assert_eq!(det.successes("trip.arrange"), 1);
         assert!(det.lookup_cache("trip.arrange").is_some());
     }
+
+    #[test]
+    fn executor_does_not_record_a_serving_itself() {
+        // The serving classification belongs to the caller and to the
+        // engine's own serving paths (L1 lookup, L2 macro, L3 trigger).
+        // If the executor recorded L0 on every success, a plan served
+        // from the L1 cache and then executed here would be counted
+        // twice — once as L1, once as L0. The slice records L0 in its
+        // own probabilistic path instead (see
+        // `robot_slice::RobotSlice::execute_plan`); the executor records
+        // only the success, for macro learning.
+        let mut w = world();
+        let mut det = DetEngine::new();
+        let mut planner = Planner::new(FakeModel::trip_planner("2026-11-02"));
+        let plan = planner.plan("出差", &[]);
+        let caps = trip_caps(&mut w.kernel, false);
+        let outcome = Executor::execute(
+            &mut w.kernel,
+            Some(&mut det),
+            "agent",
+            &plan,
+            &caps,
+            &facts(),
+            &mut approve_all,
+            &versions(),
+        );
+        assert!(matches!(outcome, ExecOutcome::Executed { .. }));
+        assert_eq!(det.successes("trip.arrange"), 1, "success is still recorded");
+        assert_eq!(
+            det.served_counts().total(),
+            0,
+            "no serving recorded by the executor"
+        );
+        // An L1 hit counts once, even when the cached plan is then
+        // executed through this same executor with the same engine.
+        let cached = det.lookup_cache("trip.arrange").expect("L1 hit");
+        let outcome = Executor::execute(
+            &mut w.kernel,
+            Some(&mut det),
+            "agent",
+            &cached,
+            &caps,
+            &facts(),
+            &mut approve_all,
+            &versions(),
+        );
+        assert!(matches!(outcome, ExecOutcome::Executed { .. }));
+        let counts = det.served_counts();
+        assert_eq!(counts.l1_cache, 1);
+        assert_eq!(counts.l0_model, 0, "the L1 execution must not also count as L0");
+        assert_eq!(counts.total(), 1);
+    }
 }
