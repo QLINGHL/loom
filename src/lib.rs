@@ -26,6 +26,7 @@ pub mod device;
 pub mod determinization;
 pub mod disclosure;
 pub mod drift;
+pub mod dual_model;
 pub mod genui;
 pub mod injection;
 pub mod intent;
