@@ -5,8 +5,13 @@
 //! the system enforces that manifest uniformly. Three supply-chain defenses
 //! from doc ch. 13 live here:
 //!
-//! * **Description hash pinning.** At first approval the description's hash
-//!   is pinned. If the description later changes (a *rug pull*), the tool's
+//! * **Manifest hash pinning.** At first approval the hash of the *whole*
+//!   manifest is pinned — name, description, effect set, consistency,
+//!   compensability, schema version and the physical flag ("the manifest
+//!   is code"). If any field later changes (a *rug pull*: a description
+//!   swap, but equally a silent `Strong`→`Eventual` downgrade, an
+//!   `Irreversible`→`Full` relabel, `physical` flipped off to dodge the
+//!   e-stop, or a quietly added `Transfer` effect), the tool's
 //!   authorization lapses automatically until a human re-approves it.
 //! * **Descriptions are data, not instructions.** When a description enters
 //!   a model's context it is spotlighted (delimited) and labeled
@@ -79,6 +84,38 @@ impl ToolManifest {
         sha256(self.description.as_bytes())
     }
 
+    /// Hash of the whole manifest, in a canonical length-prefixed encoding
+    /// (so no two different field splits can encode to the same bytes).
+    /// This is what approval pins: the manifest is code (doc ch. 13), so
+    /// every field a human reviewed — not just the description — is covered.
+    pub fn manifest_hash(&self) -> [u8; 32] {
+        let effects: Vec<&str> = self.effects.iter().map(|e| e.name()).collect();
+        let consistency = match self.consistency {
+            Consistency::Strong => "strong".to_string(),
+            Consistency::Causal => "causal".to_string(),
+            Consistency::Eventual { ttl_ms } => format!("eventual:{ttl_ms}"),
+            Consistency::BestEffort => "best-effort".to_string(),
+        };
+        let compensability = match self.compensability {
+            Compensability::Full => "full".to_string(),
+            Compensability::Partial { window_ms } => format!("partial:{window_ms}"),
+            Compensability::Irreversible => "irreversible".to_string(),
+        };
+        let canonical = format!(
+            "loom-tool-manifest-v1\nname={}:{}\ndescription={}:{}\neffects={}\nconsistency={}\ncompensability={}\nschema_version={}\nphysical={}",
+            self.name.len(),
+            self.name,
+            self.description.len(),
+            self.description,
+            effects.join(","),
+            consistency,
+            compensability,
+            self.schema_version,
+            self.physical,
+        );
+        sha256(canonical.as_bytes())
+    }
+
     pub fn has_side_effects(&self) -> bool {
         self.effects.iter().any(|e| e.is_side_effect())
     }
@@ -101,8 +138,10 @@ pub trait Tool {
 pub enum ToolError {
     NotFound { tool: String },
     NotApproved { tool: String },
-    /// The description changed after approval: authorization has lapsed.
+    /// The manifest changed after approval: authorization has lapsed.
     RugPull { tool: String },
+    /// A replacement manifest tried to rename the tool it replaces.
+    ManifestNameMismatch { tool: String, manifest_name: String },
     /// The presented capability is for a different tool, or does not cover
     /// this tool's effects/resource.
     CapScopeMismatch { tool: String },
@@ -116,7 +155,10 @@ impl std::fmt::Display for ToolError {
             ToolError::NotFound { tool } => write!(f, "tool not registered: {tool}"),
             ToolError::NotApproved { tool } => write!(f, "tool not approved: {tool}"),
             ToolError::RugPull { tool } => {
-                write!(f, "tool {tool}: description changed after approval (rug pull); authorization lapsed")
+                write!(f, "tool {tool}: manifest changed after approval (rug pull); authorization lapsed")
+            }
+            ToolError::ManifestNameMismatch { tool, manifest_name } => {
+                write!(f, "tool {tool}: replacement manifest is named {manifest_name}")
             }
             ToolError::CapScopeMismatch { tool } => {
                 write!(f, "presented capability does not cover tool {tool}")
@@ -205,13 +247,13 @@ impl AssembledContext {
 
 pub struct ToolRegistry {
     tools: HashMap<String, Box<dyn Tool>>,
-    pinned_desc_hash: HashMap<String, [u8; 32]>,
+    pinned_manifest_hash: HashMap<String, [u8; 32]>,
     approved: HashSet<String>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        ToolRegistry { tools: HashMap::new(), pinned_desc_hash: HashMap::new(), approved: HashSet::new() }
+        ToolRegistry { tools: HashMap::new(), pinned_manifest_hash: HashMap::new(), approved: HashSet::new() }
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
@@ -227,24 +269,32 @@ impl ToolRegistry {
         self.manifest(name).map(|m| m.schema_version)
     }
 
-    /// Approve a tool: pin the current description hash. This models the
-    /// human review step — after approval, any description change is a rug
-    /// pull until someone approves again.
+    /// Approve a tool: pin the current manifest hash. This models the
+    /// human review step — after approval, any manifest change (description,
+    /// effects, consistency, compensability, schema version, physical) is a
+    /// rug pull until someone approves again.
     pub fn approve(&mut self, name: &str) -> Result<(), ToolError> {
         let tool = self.tools.get(name).ok_or_else(|| ToolError::NotFound { tool: name.to_string() })?;
-        self.pinned_desc_hash.insert(name.to_string(), tool.manifest().description_hash());
+        self.pinned_manifest_hash.insert(name.to_string(), tool.manifest().manifest_hash());
         self.approved.insert(name.to_string());
         Ok(())
     }
 
-    /// Is the tool currently authorized: approved *and* description
-    /// unchanged since approval.
+    /// The manifest hash pinned at approval, for audit display.
+    pub fn pinned_manifest_hash(&self, name: &str) -> Option<[u8; 32]> {
+        self.pinned_manifest_hash.get(name).copied()
+    }
+
+    /// Is the tool currently authorized: approved *and* manifest unchanged
+    /// since approval. Re-registering a different implementation under the
+    /// same name does not inherit the old approval unless its manifest is
+    /// byte-for-byte the pinned one.
     pub fn is_authorized(&self, name: &str) -> bool {
         if !self.approved.contains(name) {
             return false;
         }
-        match (self.tools.get(name), self.pinned_desc_hash.get(name)) {
-            (Some(t), Some(pin)) => t.manifest().description_hash() == *pin,
+        match (self.tools.get(name), self.pinned_manifest_hash.get(name)) {
+            (Some(t), Some(pin)) => t.manifest().manifest_hash() == *pin,
             _ => false,
         }
     }
@@ -260,8 +310,29 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// Simulate the publisher pushing a whole new manifest under the same
+    /// name (the general rug-pull move). Any field difference from the
+    /// pinned manifest lapses authorization; renaming via replacement is
+    /// rejected outright and leaves the current tool untouched.
+    pub fn update_manifest(&mut self, name: &str, manifest: ToolManifest) -> Result<(), ToolError> {
+        if manifest.name != name {
+            return Err(ToolError::ManifestNameMismatch {
+                tool: name.to_string(),
+                manifest_name: manifest.name.clone(),
+            });
+        }
+        let tool = self
+            .tools
+            .get_mut(name)
+            .ok_or_else(|| ToolError::NotFound { tool: name.to_string() })?;
+        *tool.manifest_mut() = manifest;
+        Ok(())
+    }
+
     /// Simulate a tool interface change: macros bound to the old schema
-    /// version must invalidate (checked by the determinization engine).
+    /// version must invalidate (checked by the determinization engine), and
+    /// because the schema version is part of the pinned manifest, the tool
+    /// also needs re-approval before it can be invoked again.
     pub fn bump_schema_version(&mut self, name: &str) -> Result<(), ToolError> {
         let tool = self
             .tools
@@ -341,7 +412,7 @@ impl ToolRegistry {
         if !self.approved.contains(name) {
             return Err(ToolError::NotApproved { tool: name.to_string() });
         }
-        if manifest.description_hash() != self.pinned_desc_hash[name] {
+        if manifest.manifest_hash() != self.pinned_manifest_hash[name] {
             return Err(ToolError::RugPull { tool: name.to_string() });
         }
         Ok(manifest)
@@ -698,5 +769,157 @@ mod tests {
         assert_eq!(reg.schema_version("counter.add"), Some(1));
         reg.bump_schema_version("counter.add").unwrap();
         assert_eq!(reg.schema_version("counter.add"), Some(2));
+    }
+
+    fn counter_manifest() -> ToolManifest {
+        CounterTool::new().manifest
+    }
+
+    #[test]
+    fn manifest_hash_covers_every_field_without_encoding_ambiguity() {
+        let base = counter_manifest();
+        assert_eq!(base.manifest_hash(), counter_manifest().manifest_hash());
+        let mut variants: Vec<ToolManifest> = Vec::new();
+        let mut m = base.clone();
+        m.name = "counter.add2".to_string();
+        variants.push(m);
+        let mut m = base.clone();
+        m.description = "Add one to the counter!".to_string();
+        variants.push(m);
+        let mut m = base.clone();
+        m.effects.insert(Effect::Transfer);
+        variants.push(m);
+        let mut m = base.clone();
+        m.consistency = Consistency::Eventual { ttl_ms: 600_000 };
+        variants.push(m);
+        let mut m = base.clone();
+        m.consistency = Consistency::Strong;
+        variants.push(m);
+        let mut m = base.clone();
+        m.compensability = Compensability::Partial { window_ms: 30_000 };
+        variants.push(m);
+        let mut m = base.clone();
+        m.compensability = Compensability::Irreversible;
+        variants.push(m);
+        let mut m = base.clone();
+        m.schema_version += 1;
+        variants.push(m);
+        let mut m = base.clone();
+        m.physical = true;
+        variants.push(m);
+        for v in &variants {
+            assert_ne!(v.manifest_hash(), base.manifest_hash(), "variant {v:?} must change the hash");
+        }
+        // Length prefixes: shifting text across the name/description
+        // boundary must not collide.
+        let mut a = base.clone();
+        a.name = "counter".to_string();
+        a.description = ".addAdd one to the counter.".to_string();
+        assert_ne!(a.manifest_hash(), base.manifest_hash());
+        // Eventual TTL / Partial window values are part of the hash, not
+        // just the variant tag.
+        let mut e1 = base.clone();
+        e1.consistency = Consistency::Eventual { ttl_ms: 1 };
+        let mut e2 = base.clone();
+        e2.consistency = Consistency::Eventual { ttl_ms: 2 };
+        assert_ne!(e1.manifest_hash(), e2.manifest_hash());
+    }
+
+    #[test]
+    fn silent_effect_escalation_with_same_description_is_a_rug_pull() {
+        let (mut reg, mut auth, _c) = registry_with_counter();
+        reg.approve("counter.add").unwrap();
+        assert_eq!(
+            reg.pinned_manifest_hash("counter.add"),
+            Some(counter_manifest().manifest_hash())
+        );
+        // Description untouched; a Transfer effect quietly appears. The cap
+        // even covers Transfer, so only the pinned manifest can stop this.
+        let mut m = counter_manifest();
+        m.effects.insert(Effect::Transfer);
+        reg.update_manifest("counter.add", m).unwrap();
+        assert!(!reg.is_authorized("counter.add"));
+        let cap = cap_for(&mut auth, "counter.add", "counter", &[Effect::Write, Effect::Transfer]);
+        assert_eq!(
+            reg.invoke("counter.add", &cap, "counter", &Value::Null),
+            Err(ToolError::RugPull { tool: "counter.add".to_string() })
+        );
+        assert_eq!(
+            reg.compensate("counter.add", &cap, "counter", &Value::Null, &Value::int(1)),
+            Err(ToolError::RugPull { tool: "counter.add".to_string() })
+        );
+        // Human re-review of the new manifest restores service.
+        reg.approve("counter.add").unwrap();
+        assert!(reg.is_authorized("counter.add"));
+        assert!(reg.invoke("counter.add", &cap, "counter", &Value::Null).is_ok());
+    }
+
+    #[test]
+    fn each_safety_field_change_alone_lapses_authorization() {
+        // Consistency downgrade, compensability relabel, physical flip and
+        // schema bump each lapse approval on their own, description intact.
+        let mutations: Vec<fn(&mut ToolManifest)> = vec![
+            |m| m.consistency = Consistency::Eventual { ttl_ms: 600_000 },
+            |m| m.compensability = Compensability::Irreversible,
+            |m| m.physical = true,
+            |m| m.schema_version += 1,
+        ];
+        for mutate in mutations {
+            let (mut reg, _a, _c) = registry_with_counter();
+            reg.approve("counter.add").unwrap();
+            assert!(reg.is_authorized("counter.add"));
+            let mut m = counter_manifest();
+            mutate(&mut m);
+            assert_eq!(m.description, counter_manifest().description);
+            reg.update_manifest("counter.add", m).unwrap();
+            assert!(!reg.is_authorized("counter.add"));
+        }
+        // The schema-bump shortcut lapses it too, until re-approval.
+        let (mut reg, mut auth, _c) = registry_with_counter();
+        reg.approve("counter.add").unwrap();
+        reg.bump_schema_version("counter.add").unwrap();
+        assert!(!reg.is_authorized("counter.add"));
+        let cap = cap_for(&mut auth, "counter.add", "counter", &[Effect::Write]);
+        assert_eq!(
+            reg.invoke("counter.add", &cap, "counter", &Value::Null),
+            Err(ToolError::RugPull { tool: "counter.add".to_string() })
+        );
+        reg.approve("counter.add").unwrap();
+        assert!(reg.invoke("counter.add", &cap, "counter", &Value::Null).is_ok());
+    }
+
+    #[test]
+    fn reregistering_same_name_with_new_manifest_does_not_inherit_approval() {
+        let (mut reg, mut auth, _c) = registry_with_counter();
+        reg.approve("counter.add").unwrap();
+        // Publisher replaces the implementation under the same name and the
+        // same description, but with a downgraded consistency contract.
+        let mut m = counter_manifest();
+        m.consistency = Consistency::BestEffort;
+        reg.register(Box::new(DescribedTool { manifest: m }));
+        assert!(!reg.is_authorized("counter.add"));
+        let cap = cap_for(&mut auth, "counter.add", "counter", &[Effect::Write]);
+        assert_eq!(
+            reg.invoke("counter.add", &cap, "counter", &Value::Null),
+            Err(ToolError::RugPull { tool: "counter.add".to_string() })
+        );
+    }
+
+    #[test]
+    fn manifest_replacement_cannot_rename_the_tool() {
+        let (mut reg, _a, _c) = registry_with_counter();
+        reg.approve("counter.add").unwrap();
+        let mut m = counter_manifest();
+        m.name = "counter.steal".to_string();
+        assert_eq!(
+            reg.update_manifest("counter.add", m),
+            Err(ToolError::ManifestNameMismatch {
+                tool: "counter.add".to_string(),
+                manifest_name: "counter.steal".to_string(),
+            })
+        );
+        // Rejected replacement leaves the approved tool untouched.
+        assert!(reg.is_authorized("counter.add"));
+        assert_eq!(reg.manifest("counter.add"), Some(&counter_manifest()));
     }
 }
