@@ -17,9 +17,16 @@
 //!   applies to a scope and to *every scope derived from it*, and it is
 //!   evaluated at verification time — so a deny added *after* a delegation
 //!   still blocks the delegate. Deny can never be attenuated away.
+//! * **Renewal re-evaluates risk** (doc ch. 13): a long task renews its
+//!   short lease instead of holding a long one, and renewal is a fresh
+//!   decision, not a silent extension — current deny rules, revocation,
+//!   expiry and remaining uses are all re-checked, high-risk scopes need
+//!   a fresh user confirmation, the new lease is never longer than the
+//!   original window, consumed uses carry over, and the old token is
+//!   superseded so two live copies never coexist.
 
 use crate::crypto::{hex, hmac_sha256, mac_eq};
-use crate::typesys::Effect;
+use crate::typesys::{derive_risk, Effect, Risk};
 use crate::Clock;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -180,6 +187,15 @@ pub enum CapError {
     NotSubset,
     ExpiryExceedsParent,
     Unknown { id: u64 },
+    /// The token was replaced by a renewed lease; only the newest
+    /// token of a renewal chain is live.
+    Superseded { id: u64 },
+    /// Renewal asked for a lease longer than the original window
+    /// (or a zero lease): renewal never widens the grant in time.
+    InvalidLease { requested_ms: u64, max_ms: u64 },
+    /// High/Critical-risk scopes may only renew with a fresh user
+    /// confirmation (doc ch. 13, risk re-evaluation at renewal).
+    RenewalNeedsConfirmation { risk: Risk },
 }
 
 impl std::fmt::Display for CapError {
@@ -195,10 +211,33 @@ impl std::fmt::Display for CapError {
             CapError::NotSubset => write!(f, "derived scope is not a subset of the parent scope"),
             CapError::ExpiryExceedsParent => write!(f, "derived expiry exceeds the parent's expiry"),
             CapError::Unknown { id } => write!(f, "capability {id} was not issued by this authority"),
+            CapError::Superseded { id } => {
+                write!(f, "capability {id} was superseded by a renewed lease")
+            }
+            CapError::InvalidLease { requested_ms, max_ms } => {
+                write!(f, "renewal lease {requested_ms}ms exceeds the original {max_ms}ms window")
+            }
+            CapError::RenewalNeedsConfirmation { risk } => {
+                write!(f, "renewing a {}-risk capability needs fresh user confirmation", risk.name())
+            }
         }
     }
 }
 impl std::error::Error for CapError {}
+
+/// What the caller can present at renewal time for the risk
+/// re-evaluation (doc ch. 13). A confirmation is *fresh* evidence the
+/// user still wants this grant alive; it is not stored on the token.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenewalContext {
+    pub user_confirmed: bool,
+}
+
+impl RenewalContext {
+    pub fn confirmed() -> Self {
+        RenewalContext { user_confirmed: true }
+    }
+}
 
 /// The kernel-side issuer/verifier. Holds the signing secret; userland code
 /// never sees it, which is what makes tokens unforgeable.
@@ -208,6 +247,7 @@ pub struct CapabilityAuthority {
     next_id: u64,
     issued: HashSet<u64>,
     revoked: HashSet<u64>,
+    superseded: HashSet<u64>,
     children: HashMap<u64, Vec<u64>>,
     uses: HashMap<u64, u32>,
     denies: Vec<DenyRule>,
@@ -221,6 +261,7 @@ impl CapabilityAuthority {
             next_id: 1,
             issued: HashSet::new(),
             revoked: HashSet::new(),
+            superseded: HashSet::new(),
             children: HashMap::new(),
             uses: HashMap::new(),
             denies: Vec::new(),
@@ -278,6 +319,9 @@ impl CapabilityAuthority {
         if self.revoked.contains(&cap.claims.id) {
             return Err(CapError::Revoked { id: cap.claims.id });
         }
+        if self.superseded.contains(&cap.claims.id) {
+            return Err(CapError::Superseded { id: cap.claims.id });
+        }
         if self.denies.iter().any(|d| cap.claims.scope.intersects_deny(d)) {
             return Err(CapError::Denied);
         }
@@ -327,6 +371,62 @@ impl CapabilityAuthority {
         self.next_id += 1;
         self.issued.insert(claims.id);
         self.children.entry(parent.claims.id).or_default().push(claims.id);
+        let sig = self.sign(&claims);
+        Ok(Capability { claims, sig })
+    }
+
+    /// Renew a short lease for a long task (doc ch. 13: "长期任务需续租，
+    /// 续租时重新评估风险"). Renewal is a fresh decision against current
+    /// state, never a silent extension of `expires_ms`:
+    ///
+    /// * the old token must verify *now* — expired, revoked, newly
+    ///   denied or use-exhausted tokens cannot renew (an expired lease
+    ///   must be re-requested from scratch, or the lease means nothing);
+    /// * the new lease may not exceed the original lease window;
+    /// * holder, scope and `max_uses` carry over unchanged, and uses
+    ///   already consumed carry over too — renewal cannot widen the
+    ///   grant or reset its use budget;
+    /// * High/Critical-risk scopes (per [`derive_risk`]) require a
+    ///   fresh user confirmation in `ctx`;
+    /// * the old token is superseded the moment the new one is issued,
+    ///   and the new token hangs under the old one in the delegation
+    ///   tree, so revoking the original still cascades to the renewal.
+    ///
+    /// A refused renewal leaves the old token exactly as it was: it
+    /// stays live until its own expiry.
+    pub fn renew(
+        &mut self,
+        cap: &Capability,
+        ttl_ms: u64,
+        ctx: &RenewalContext,
+    ) -> Result<Capability, CapError> {
+        self.verify(cap)?;
+        let original_lease = cap.claims.expires_ms - cap.claims.issued_ms;
+        if ttl_ms == 0 || ttl_ms > original_lease {
+            return Err(CapError::InvalidLease { requested_ms: ttl_ms, max_ms: original_lease });
+        }
+        let risk = derive_risk(&cap.claims.scope.effects);
+        if risk >= Risk::High && !ctx.user_confirmed {
+            return Err(CapError::RenewalNeedsConfirmation { risk });
+        }
+        let now = self.clock.now_ms();
+        let claims = CapClaims {
+            id: self.next_id,
+            holder: cap.claims.holder.clone(),
+            scope: cap.claims.scope.clone(),
+            issued_ms: now,
+            expires_ms: now + ttl_ms,
+            max_uses: cap.claims.max_uses,
+            parent: Some(cap.claims.id),
+            generation: cap.claims.generation + 1,
+        };
+        self.next_id += 1;
+        self.issued.insert(claims.id);
+        self.children.entry(cap.claims.id).or_default().push(claims.id);
+        if let Some(used) = self.uses.remove(&cap.claims.id) {
+            self.uses.insert(claims.id, used);
+        }
+        self.superseded.insert(cap.claims.id);
         let sig = self.sign(&claims);
         Ok(Capability { claims, sig })
     }
@@ -516,6 +616,124 @@ mod tests {
         assert!(auth.verify_and_consume(&cap).is_ok());
         assert_eq!(auth.verify(&cap), Err(CapError::UsesExhausted { id: cap.id() }));
         assert_eq!(auth.uses_of(cap.id()), 2);
+    }
+
+    #[test]
+    fn renewal_extends_lease_and_supersedes_old_token() {
+        let c = clock();
+        let mut auth = authority(&c);
+        let cap = auth.issue("agent-1", file_scope(), 600_000);
+        c.advance(500_000); // long task, lease nearly out
+        let renewed = auth.renew(&cap, 600_000, &RenewalContext::default()).unwrap();
+        assert_eq!(renewed.holder(), "agent-1");
+        assert_eq!(renewed.scope(), cap.scope());
+        assert_eq!(renewed.claims.parent, Some(cap.id()));
+        // Old token is dead immediately; only the renewal is live.
+        assert_eq!(auth.verify(&cap), Err(CapError::Superseded { id: cap.id() }));
+        assert!(auth.verify(&renewed).is_ok());
+        // Past the original expiry the renewal still works...
+        c.advance(200_000);
+        assert!(auth.verify(&renewed).is_ok());
+        // ...and it can itself be renewed (a chain, not a long lease).
+        let again = auth.renew(&renewed, 600_000, &RenewalContext::default()).unwrap();
+        assert!(auth.verify(&again).is_ok());
+        assert_eq!(auth.verify(&renewed), Err(CapError::Superseded { id: renewed.id() }));
+    }
+
+    #[test]
+    fn renewal_lease_never_exceeds_original_window() {
+        let c = clock();
+        let mut auth = authority(&c);
+        let cap = auth.issue("agent-1", file_scope(), 60_000);
+        assert_eq!(
+            auth.renew(&cap, 60_001, &RenewalContext::default()),
+            Err(CapError::InvalidLease { requested_ms: 60_001, max_ms: 60_000 })
+        );
+        assert_eq!(
+            auth.renew(&cap, 0, &RenewalContext::default()),
+            Err(CapError::InvalidLease { requested_ms: 0, max_ms: 60_000 })
+        );
+        // A refused renewal leaves the old token live.
+        assert!(auth.verify(&cap).is_ok());
+    }
+
+    #[test]
+    fn expired_revoked_or_denied_tokens_cannot_renew() {
+        let c = clock();
+        let mut auth = authority(&c);
+        // Expired: must re-request from scratch, not renew.
+        let cap = auth.issue("agent-1", file_scope(), 60_000);
+        c.advance(60_000);
+        assert!(matches!(
+            auth.renew(&cap, 60_000, &RenewalContext::default()),
+            Err(CapError::Expired { .. })
+        ));
+        // Revoked.
+        let cap = auth.issue("agent-1", file_scope(), 600_000);
+        auth.revoke(cap.id());
+        assert_eq!(
+            auth.renew(&cap, 600_000, &RenewalContext::default()),
+            Err(CapError::Revoked { id: cap.id() })
+        );
+        // A deny rule that landed after issuance blocks renewal too:
+        // risk is re-evaluated against *current* policy.
+        let cap = auth.issue("agent-1", file_scope(), 600_000);
+        auth.add_deny(DenyRule::for_tool("file.read", "/docs"));
+        assert_eq!(auth.renew(&cap, 600_000, &RenewalContext::default()), Err(CapError::Denied));
+    }
+
+    #[test]
+    fn renewal_carries_consumed_uses_over() {
+        let c = clock();
+        let mut auth = authority(&c);
+        let cap = auth.issue_with_uses("agent-1", file_scope(), 600_000, 2);
+        auth.verify_and_consume(&cap).unwrap();
+        let renewed = auth.renew(&cap, 600_000, &RenewalContext::default()).unwrap();
+        // One use was already spent; renewal does not reset the budget.
+        assert_eq!(auth.uses_of(renewed.id()), 1);
+        auth.verify_and_consume(&renewed).unwrap();
+        assert_eq!(auth.verify(&renewed), Err(CapError::UsesExhausted { id: renewed.id() }));
+        // And an exhausted token cannot renew its way back to life.
+        assert_eq!(
+            auth.renew(&renewed, 600_000, &RenewalContext::default()),
+            Err(CapError::UsesExhausted { id: renewed.id() })
+        );
+    }
+
+    #[test]
+    fn high_risk_renewal_needs_fresh_confirmation() {
+        let c = clock();
+        let mut auth = authority(&c);
+        let pay = Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]);
+        let cap = auth.issue("agent-1", pay, 600_000);
+        assert_eq!(
+            auth.renew(&cap, 600_000, &RenewalContext::default()),
+            Err(CapError::RenewalNeedsConfirmation { risk: Risk::Critical })
+        );
+        // Refusal leaves the old token live until its own expiry.
+        assert!(auth.verify(&cap).is_ok());
+        let renewed = auth.renew(&cap, 600_000, &RenewalContext::confirmed()).unwrap();
+        assert!(auth.verify(&renewed).is_ok());
+        // Medium risk (Write) renews without confirmation.
+        let w = auth.issue(
+            "agent-1",
+            Scope::new("cal.write", &["calendar"], &[Effect::Write]),
+            600_000,
+        );
+        assert!(auth.renew(&w, 600_000, &RenewalContext::default()).is_ok());
+    }
+
+    #[test]
+    fn revoking_original_cascades_to_renewal() {
+        let c = clock();
+        let mut auth = authority(&c);
+        let cap = auth.issue("agent-1", file_scope(), 600_000);
+        let renewed = auth.renew(&cap, 600_000, &RenewalContext::default()).unwrap();
+        assert!(auth.verify(&renewed).is_ok());
+        // One-click revocation of the original grant kills the renewal
+        // too — renewal is not an escape from revocation.
+        auth.revoke(cap.id());
+        assert_eq!(auth.verify(&renewed), Err(CapError::Revoked { id: renewed.id() }));
     }
 
     #[test]

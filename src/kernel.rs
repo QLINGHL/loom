@@ -28,7 +28,9 @@
 //! so a latched e-stop cannot be bypassed by staging first and
 //! committing later.
 
-use crate::capabilities::{CapError, Capability, CapabilityAuthority, LinearCapability, Scope};
+use crate::capabilities::{
+    CapError, Capability, CapabilityAuthority, LinearCapability, RenewalContext, Scope,
+};
 use crate::crypto::sha256_hex;
 use crate::memory::{Memory, MemoryError, Provenance, Recall};
 use crate::safety::{CollisionEvent, PhysicalAction, ResetAuthority, SafetyError, SafetyMonitor};
@@ -57,6 +59,7 @@ pub enum LedgerKind {
     ContextAttached,
     ContextRevoked,
     CapIssued,
+    CapRenewed,
     CapRevoked,
     Act,
     ActStaged,
@@ -531,6 +534,29 @@ impl Kernel {
         let child = self.authority.attenuate(parent, new_holder, narrower, ttl_ms)?;
         self.log(new_holder, LedgerKind::CapIssued, Some(&child.claims.scope.tool), None, Some(&child), None, format!("attenuated from cap {}", parent.id()));
         Ok(child)
+    }
+
+    /// Renew a capability's short lease (doc ch. 13). Risk is
+    /// re-evaluated at renewal: the holder's *current* trust level must
+    /// still cover the scope's derived risk — the same gate as
+    /// `cap_request`, run again — and the authority re-checks expiry,
+    /// revocation, deny rules and remaining uses, requiring a fresh
+    /// user confirmation for High/Critical scopes. A refused renewal
+    /// leaves the old token live until its own expiry.
+    pub fn cap_renew(
+        &mut self,
+        cap: &Capability,
+        ttl_ms: u64,
+        ctx: &RenewalContext,
+    ) -> Result<Capability, KernelError> {
+        let risk = derive_risk(&cap.claims.scope.effects);
+        if !self.trust.authorize(cap.holder(), risk) {
+            self.log(cap.holder(), LedgerKind::ActDenied, Some(&cap.claims.scope.tool), None, Some(cap), None, format!("renewal refused: trust level {} too low for {} risk", self.trust.level(cap.holder()), risk.name()));
+            return Err(KernelError::TrustDenied { risk });
+        }
+        let renewed = self.authority.renew(cap, ttl_ms, ctx)?;
+        self.log(cap.holder(), LedgerKind::CapRenewed, Some(&renewed.claims.scope.tool), None, Some(&renewed), None, format!("cap {} renewed as cap {} ({} risk re-evaluated)", cap.id(), renewed.id(), risk.name()));
+        Ok(renewed)
     }
 
     pub fn cap_revoke(&mut self, id: u64) {
@@ -1609,6 +1635,32 @@ mod tests {
         // After enough user confirmations the same request succeeds.
         trust_up(&mut k, "rookie");
         assert!(k.cap_request("rookie", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 60_000).is_ok());
+    }
+
+    #[test]
+    fn cap_renewal_re_evaluates_risk_and_is_ledgered() {
+        let (mut k, clock) = setup();
+        trust_up(&mut k, "agent");
+        let cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        clock.advance(500_000);
+        // Critical-risk renewal without fresh confirmation is refused,
+        // and the old token stays live.
+        let err = k.cap_renew(&cap, 600_000, &RenewalContext::default());
+        assert!(matches!(
+            err,
+            Err(KernelError::Cap(CapError::RenewalNeedsConfirmation { risk: Risk::Critical }))
+        ));
+        let renewed = k.cap_renew(&cap, 600_000, &RenewalContext::confirmed()).unwrap();
+        assert_ne!(renewed.id(), cap.id());
+        assert!(k
+            .ledger()
+            .iter()
+            .any(|e| e.kind == LedgerKind::CapRenewed && e.detail.contains("re-evaluated")));
+        // Low-risk renewal needs no confirmation.
+        let read = read_cap(&mut k, "cal.read", "calendar");
+        assert!(k.cap_renew(&read, 600_000, &RenewalContext::default()).is_ok());
     }
 
     #[test]
