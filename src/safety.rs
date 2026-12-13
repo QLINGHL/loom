@@ -563,6 +563,7 @@ mod tests {
             tier: Compensability::Irreversible,
             applied_ms: 100,
             idempotency_key: "drive-2".into(),
+            cap_id: 0,
         };
         assert_eq!(compensation_status(&step, 10_000), CompStatus::Never);
         let reversible = AppliedStep { tier: Compensability::Full, ..step.clone() };

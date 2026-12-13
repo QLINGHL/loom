@@ -153,6 +153,30 @@ pub struct CompensationReport {
     pub not_compensated: Vec<(String, String)>,
 }
 
+/// Outcome of a capability revocation (doc ch. 13: "one-click recall;
+/// in-flight actions abort at once and compensation fires"). Committed
+/// transactions are deliberately absent: revocation never rewrites
+/// committed history — `undo` stays the explicit primitive for that.
+#[derive(Debug, Clone, Default)]
+pub struct RevocationReport {
+    /// Caps newly revoked by this call (the token plus its delegation
+    /// descendants). Empty when the subtree was already revoked.
+    pub revoked_caps: Vec<u64>,
+    /// In-flight transactions aborted because an applied or staged step
+    /// ran under a revoked cap.
+    pub aborted_txns: Vec<u64>,
+    /// Applied steps compensated, by tool name, in compensation order.
+    pub compensated: Vec<String>,
+    /// Applied steps that could not be taken back, with the reason.
+    pub not_compensated: Vec<(String, String)>,
+    /// Staged (cooling-off, never dispatched) steps dropped with the
+    /// aborted transactions — cancelling before dispatch is free.
+    pub dropped_staged: usize,
+    /// Held physical actions dropped because their cap was revoked;
+    /// they are not left around for a later re-dispatch.
+    pub dropped_held: usize,
+}
+
 #[derive(Debug)]
 pub enum KernelError {
     Cap(CapError),
@@ -559,9 +583,74 @@ impl Kernel {
         Ok(renewed)
     }
 
-    pub fn cap_revoke(&mut self, id: u64) {
-        self.authority.revoke(id);
-        self.log("kernel", LedgerKind::CapRevoked, None, None, None, None, format!("cap {id} revoked (with descendants)"));
+    /// Revoke a capability and its whole delegation subtree, and react
+    /// at once (doc ch. 13: "one-click recall; in-flight actions abort
+    /// immediately and compensation fires"). Marking the token revoked
+    /// alone is only passive defense — later `act()` calls get refused,
+    /// but work already in flight would linger: applied steps in an
+    /// Open transaction never compensated, staged irreversible steps
+    /// only failing at commit time, held physical actions still queued
+    /// for re-dispatch under a dead cap. So revocation also:
+    ///
+    /// * drops held physical actions whose cap was revoked;
+    /// * aborts every in-flight transaction (Open / cooling-off) with
+    ///   an applied or staged step under a revoked cap — staged steps
+    ///   are dropped undispatched, applied steps are compensated in
+    ///   reverse order, un-compensatable ones are reported honestly.
+    ///
+    /// Committed transactions are untouched: revocation does not
+    /// rewrite committed history, `undo` remains the explicit way back.
+    /// Revoking an already-revoked subtree is idempotent (empty report).
+    pub fn cap_revoke(&mut self, id: u64) -> RevocationReport {
+        let revoked = self.authority.revoke(id);
+        let mut report = RevocationReport { revoked_caps: revoked.clone(), ..Default::default() };
+        if revoked.is_empty() {
+            return report;
+        }
+        let dead: std::collections::HashSet<u64> = revoked.iter().copied().collect();
+
+        // Held physical actions under a dead cap: drop, never re-dispatch.
+        let held_dead: Vec<u64> = self
+            .held_acts
+            .iter()
+            .filter(|(_, h)| dead.contains(&h.cap.id()))
+            .map(|(action_id, _)| *action_id)
+            .collect();
+        for action_id in held_dead {
+            if self.drop_held(action_id) {
+                report.dropped_held += 1;
+            }
+        }
+
+        // In-flight transactions touching a dead cap abort now.
+        for txn in self.txns.in_flight_ids() {
+            let touches_applied = self
+                .txns
+                .get(txn)
+                .is_some_and(|t| t.applied.iter().any(|s| s.cap_id != 0 && dead.contains(&s.cap_id)));
+            let touches_staged = self
+                .staged_caps
+                .get(&txn)
+                .is_some_and(|caps| caps.iter().any(|(_, c)| dead.contains(&c.id())));
+            if !touches_applied && !touches_staged {
+                continue;
+            }
+            let agent = self.txns.get(txn).map(|t| t.agent.clone()).unwrap_or_default();
+            report.dropped_staged += self.txns.staged_steps(txn).map_or(0, |s| s.len());
+            // In-flight per in_flight_ids, so abort cannot fail on state.
+            let applied = self.txns.abort(txn).unwrap_or_default();
+            self.staged_caps.remove(&txn);
+            let mut reversed = applied;
+            reversed.reverse();
+            let comp = self.run_compensations(&agent, txn, &reversed);
+            report.compensated.extend(comp.compensated);
+            report.not_compensated.extend(comp.not_compensated);
+            report.aborted_txns.push(txn);
+            self.log(&agent, LedgerKind::TxnAborted, None, None, None, Some(txn), format!("aborted by cap {id} revocation; staged dropped, applied compensated"));
+        }
+
+        self.log("kernel", LedgerKind::CapRevoked, None, None, None, None, format!("cap {id} revoked ({} caps with descendants); {} in-flight txns aborted, {} held dropped", report.revoked_caps.len(), report.aborted_txns.len(), report.dropped_held));
+        report
     }
 
     pub fn add_deny(&mut self, rule: crate::capabilities::DenyRule) {
@@ -890,6 +979,7 @@ impl Kernel {
                 tier: manifest.compensability,
                 applied_ms: now,
                 idempotency_key: opts.idempotency_key.clone(),
+                cap_id: cap.id(),
             },
         )?;
         self.log(agent, LedgerKind::Act, Some(tool), Some(resource), Some(cap), Some(txn), opts.why.clone());
@@ -1005,6 +1095,7 @@ impl Kernel {
                         tier,
                         applied_ms: self.clock.now_ms(),
                         idempotency_key: step.idempotency_key.clone(),
+                        cap_id: cap.id(),
                     },
                 )?;
                 self.log(agent, LedgerKind::Act, Some(&step.tool), Some(&step.resource), Some(&cap), Some(txn), "cooling-off release".into());
@@ -1989,5 +2080,129 @@ mod tests {
         assert!(!k.drop_held(1), "already dropped");
         assert!(k.held_physical_actions().is_empty());
         assert_eq!(k.redispatch_held(1).unwrap(), None, "dropped actions cannot be re-dispatched");
+    }
+
+    // -- Revocation aborts in-flight work (doc ch. 13) -----------------------
+
+    #[test]
+    fn revoke_aborts_open_txn_and_compensates_applied_steps() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions { idempotency_key: "evt-r1".into(), ..Default::default() }).unwrap();
+        assert_eq!(k.txn_state(txn), Some(TxnState::Open));
+
+        let report = k.cap_revoke(cap.id());
+        assert_eq!(report.revoked_caps, vec![cap.id()]);
+        assert_eq!(report.aborted_txns, vec![txn], "in-flight txn aborts at once, not at next act");
+        assert_eq!(report.compensated, vec!["cal.write".to_string()]);
+        assert!(report.not_compensated.is_empty());
+        assert_eq!(k.txn_state(txn), Some(TxnState::Aborted));
+        // And the dead cap stays dead for any later attempt.
+        let txn2 = k.txn_begin("agent", vec![]);
+        assert!(k.act("agent", txn2, &cap, "cal.write", "calendar", write_args(), ActOptions::default()).is_err());
+    }
+
+    #[test]
+    fn revoke_drops_staged_irreversible_step_before_dispatch() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let txn = k.txn_begin("agent", vec![]);
+        let out = k
+            .act("agent", txn, &cap, "bank.transfer", "acct", Value::map(vec![("amount", Value::int(200))]), ActOptions { idempotency_key: "pay-r1".into(), ..Default::default() })
+            .unwrap();
+        assert_eq!(out, Value::text("pending:cooling-off"));
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff));
+
+        let report = k.cap_revoke(cap.id());
+        assert_eq!(report.aborted_txns, vec![txn]);
+        assert_eq!(report.dropped_staged, 1, "staged step dropped undispatched");
+        assert!(report.compensated.is_empty(), "nothing was dispatched, nothing to compensate");
+        assert_eq!(k.txn_state(txn), Some(TxnState::Aborted));
+        // Commit can no longer release the dropped step.
+        assert!(k.txn_commit("agent", txn, true).is_err());
+    }
+
+    #[test]
+    fn revoke_parent_cascades_to_txn_running_under_child_cap() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let parent = cal_cap(&mut k, "agent");
+        let child = k
+            .cap_attenuate(&parent, "sub", Scope::new("cal.write", &["calendar"], &[Effect::Write]), 300_000)
+            .unwrap();
+        let txn = k.txn_begin("sub", vec![]);
+        k.act("sub", txn, &child, "cal.write", "calendar", write_args(), ActOptions { idempotency_key: "evt-r2".into(), ..Default::default() }).unwrap();
+
+        let report = k.cap_revoke(parent.id());
+        assert!(report.revoked_caps.contains(&parent.id()));
+        assert!(report.revoked_caps.contains(&child.id()), "delegation subtree revoked together");
+        assert_eq!(report.aborted_txns, vec![txn], "txn under the child cap aborts too");
+        assert_eq!(report.compensated, vec!["cal.write".to_string()]);
+        assert_eq!(k.txn_state(txn), Some(TxnState::Aborted));
+    }
+
+    #[test]
+    fn revoke_drops_held_physical_action() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let arm = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.estop_trigger("bump");
+        let held = k.act("agent", txn, &arm, "arm.move", "arm", arm_args(), arm_opts("arm-r1")).unwrap();
+        assert_eq!(held, Value::text("held:estop"));
+        assert_eq!(k.held_physical_actions().len(), 1);
+
+        let report = k.cap_revoke(arm.id());
+        assert_eq!(report.dropped_held, 1, "held action under a dead cap is dropped, not parked");
+        assert!(k.held_physical_actions().is_empty());
+        k.estop_reset("op-1").unwrap();
+        assert_eq!(k.redispatch_held(1).unwrap(), None, "nothing left to re-dispatch");
+    }
+
+    #[test]
+    fn revoke_leaves_committed_and_unrelated_txns_alone() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        // Committed history under cap A.
+        let cap_a = cal_cap(&mut k, "agent");
+        let txn_a = k.txn_begin("agent", vec![]);
+        k.act("agent", txn_a, &cap_a, "cal.write", "calendar", write_args(), ActOptions { idempotency_key: "evt-r3".into(), ..Default::default() }).unwrap();
+        k.txn_commit("agent", txn_a, true).unwrap();
+        // Unrelated in-flight txn under cap B.
+        let cap_b = cal_cap(&mut k, "agent");
+        let txn_b = k.txn_begin("agent", vec![]);
+        k.act("agent", txn_b, &cap_b, "cal.write", "calendar", write_args(), ActOptions { idempotency_key: "evt-r4".into(), ..Default::default() }).unwrap();
+
+        let report = k.cap_revoke(cap_a.id());
+        assert!(report.aborted_txns.is_empty(), "revocation does not rewrite committed history");
+        assert_eq!(k.txn_state(txn_a), Some(TxnState::Committed));
+        assert_eq!(k.txn_state(txn_b), Some(TxnState::Open), "unrelated txn untouched");
+
+        let report = k.cap_revoke(cap_b.id());
+        assert_eq!(report.aborted_txns, vec![txn_b]);
+        assert_eq!(k.txn_state(txn_a), Some(TxnState::Committed));
+    }
+
+    #[test]
+    fn revoke_is_idempotent() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions { idempotency_key: "evt-r5".into(), ..Default::default() }).unwrap();
+
+        let first = k.cap_revoke(cap.id());
+        assert_eq!(first.aborted_txns, vec![txn]);
+        let second = k.cap_revoke(cap.id());
+        assert!(second.revoked_caps.is_empty(), "already-revoked subtree revokes nothing new");
+        assert!(second.aborted_txns.is_empty());
+        assert!(second.compensated.is_empty());
+        assert_eq!(second.dropped_staged, 0);
+        assert_eq!(second.dropped_held, 0);
     }
 }

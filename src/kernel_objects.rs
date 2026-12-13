@@ -513,6 +513,7 @@ impl KernelEffect {
             tier: self.tier,
             applied_ms: self.applied_ms?,
             idempotency_key: self.idempotency_key.clone(),
+            cap_id: 0,
         })
     }
 
@@ -852,6 +853,7 @@ impl KernelObjects {
                 tier: spec.tier,
                 applied_ms: now,
                 idempotency_key: key.clone(),
+                cap_id: 0,
             },
         ).expect("transaction just begun");
         let id = self.next();

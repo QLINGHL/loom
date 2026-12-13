@@ -44,6 +44,11 @@ pub struct AppliedStep {
     pub tier: Compensability,
     pub applied_ms: u64,
     pub idempotency_key: String,
+    /// The capability the step was dispatched under (0 = unknown /
+    /// placeholder, e.g. synthetic steps in tests). Revoking that cap
+    /// aborts any in-flight transaction containing the step and fires
+    /// compensation (doc ch. 13); cap 0 never matches a revocation.
+    pub cap_id: u64,
 }
 
 /// An irreversible step withheld until commit (the cooling-off staging).
@@ -153,6 +158,21 @@ impl TxnManager {
 
     pub fn state(&self, id: u64) -> Option<TxnState> {
         self.txns.get(&id).map(|t| t.state)
+    }
+
+    /// Ids of transactions still in flight (Open or cooling off), in
+    /// ascending order. The kernel scans these when a capability is
+    /// revoked: in-flight work under a revoked cap aborts at once
+    /// (doc ch. 13), while committed history is never auto-rewritten.
+    pub fn in_flight_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .txns
+            .values()
+            .filter(|t| matches!(t.state, TxnState::Open | TxnState::PendingCoolingOff))
+            .map(|t| t.id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// The irreversible steps currently staged for this transaction, if
@@ -336,6 +356,7 @@ mod tests {
             tier,
             applied_ms: now,
             idempotency_key: key.to_string(),
+            cap_id: 0,
         }
     }
 

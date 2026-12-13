@@ -431,15 +431,25 @@ impl CapabilityAuthority {
         Ok(Capability { claims, sig })
     }
 
-    /// Revoke a token and its entire delegation subtree.
-    pub fn revoke(&mut self, id: u64) {
+    /// Revoke a token and its entire delegation subtree. Returns the ids
+    /// *newly* revoked by this call (the token plus every descendant not
+    /// already revoked), so the kernel can react to exactly what this
+    /// revocation killed — aborting in-flight work that used those caps
+    /// (doc ch. 13: "one-click recall; in-flight actions abort at once
+    /// and compensation fires"). Revoking an already-revoked subtree is
+    /// idempotent and returns an empty vec.
+    pub fn revoke(&mut self, id: u64) -> Vec<u64> {
+        let mut newly = Vec::new();
         let mut stack = vec![id];
         while let Some(cur) = stack.pop() {
-            self.revoked.insert(cur);
+            if self.revoked.insert(cur) {
+                newly.push(cur);
+            }
             if let Some(kids) = self.children.get(&cur) {
                 stack.extend(kids.iter().copied());
             }
         }
+        newly
     }
 
     /// Add a negative-capability rule. Rules are evaluated at verification
