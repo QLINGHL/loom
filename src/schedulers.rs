@@ -1022,10 +1022,20 @@ impl AgentGroup {
         self.held_caps = self.held_caps.saturating_sub(1);
     }
 
-    pub fn try_consume_side_effect(&mut self) -> Result<(), QuotaError> {
+    /// Would one more side effect fit the budget? Checked without
+    /// charging, so the kernel can validate everything else (transaction,
+    /// tool authorization, capability, speculation barrier) before any
+    /// budget — quota or capability use — is spent on a step that may
+    /// still be refused.
+    pub fn check_side_effect(&self) -> Result<(), QuotaError> {
         if self.used_side_effects >= self.quotas.side_effect_budget {
             return Err(QuotaError::SideEffects);
         }
+        Ok(())
+    }
+
+    pub fn try_consume_side_effect(&mut self) -> Result<(), QuotaError> {
+        self.check_side_effect()?;
         self.used_side_effects += 1;
         Ok(())
     }

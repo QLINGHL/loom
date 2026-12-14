@@ -98,6 +98,10 @@ pub fn compensation_status(step: &AppliedStep, now_ms: u64) -> CompStatus {
 pub enum TxnError {
     NotFound { id: u64 },
     WrongState { id: u64, state: TxnState },
+    /// The transaction belongs to a different agent: acting inside
+    /// someone else's transaction would put the effect under their
+    /// compensation/undo umbrella (and out of the caller's).
+    WrongAgent { id: u64, owner: String, agent: String },
     PreconditionFailed { name: String },
     CoolingOffActive { remaining_ms: u64 },
 }
@@ -107,6 +111,9 @@ impl std::fmt::Display for TxnError {
         match self {
             TxnError::NotFound { id } => write!(f, "transaction {id} not found"),
             TxnError::WrongState { id, state } => write!(f, "transaction {id} is in state {state:?}"),
+            TxnError::WrongAgent { id, owner, agent } => {
+                write!(f, "transaction {id} belongs to agent {owner}, not {agent}")
+            }
             TxnError::PreconditionFailed { name } => {
                 write!(f, "precondition failed: {name} (transaction never started)")
             }
@@ -196,17 +203,55 @@ impl TxnManager {
         Ok(())
     }
 
+    /// May `agent` still act inside transaction `id`? The kernel checks
+    /// this *before* dispatching anything (doc ch. 15): a step dispatched
+    /// into a missing, closed, or foreign transaction has already changed
+    /// the world by the time recording it fails, leaving an effect with
+    /// no compensation record. Only Open / PendingCoolingOff transactions
+    /// owned by the calling agent accept new steps.
+    pub fn check_actable(&self, id: u64, agent: &str) -> Result<(), TxnError> {
+        let txn = self.txns.get(&id).ok_or(TxnError::NotFound { id })?;
+        if txn.agent != agent {
+            return Err(TxnError::WrongAgent {
+                id,
+                owner: txn.agent.clone(),
+                agent: agent.to_string(),
+            });
+        }
+        match txn.state {
+            TxnState::Open | TxnState::PendingCoolingOff => Ok(()),
+            state => Err(TxnError::WrongState { id, state }),
+        }
+    }
+
     /// Result of an already-executed idempotency key, if any. Callers must
-    /// consult this before dispatching a step.
+    /// consult this before dispatching a step. The empty key means "no
+    /// idempotency requested" and never matches.
     pub fn lookup_idempotent(&self, key: &str) -> Option<Value> {
+        if key.is_empty() {
+            return None;
+        }
         self.idem.get(key).map(|r| r.result.clone())
     }
 
-    /// Record a freshly dispatched step (and its idempotency key).
+    /// Record a freshly dispatched step (and its idempotency key). The
+    /// transaction is validated first: recording into a missing or
+    /// closed transaction is refused *without* leaving an idempotency
+    /// record behind — a phantom record would make a later retry replay
+    /// a result whose effect was never booked into any transaction.
+    /// The empty key is not recorded.
     pub fn record_step(&mut self, id: u64, step: AppliedStep) -> Result<(), TxnError> {
-        self.idem.insert(step.idempotency_key.clone(), IdemRecord { result: step.result.clone() });
         let txn = self.txns.get_mut(&id).ok_or(TxnError::NotFound { id })?;
-        txn.applied.push(step);
+        match txn.state {
+            TxnState::Open | TxnState::PendingCoolingOff => {}
+            state => return Err(TxnError::WrongState { id, state }),
+        }
+        if !step.idempotency_key.is_empty() {
+            self.idem
+                .insert(step.idempotency_key.clone(), IdemRecord { result: step.result.clone() });
+        }
+        // Re-borrow: the idem insert above needed &mut self.
+        self.txns.get_mut(&id).expect("checked above").applied.push(step);
         Ok(())
     }
 
@@ -522,5 +567,45 @@ mod tests {
         mgr.abort(txn).unwrap();
         assert!(matches!(mgr.abort(txn), Err(TxnError::WrongState { .. })));
         assert!(matches!(mgr.begin_commit(999, 0, false), Err(TxnError::NotFound { .. })));
+    }
+
+    #[test]
+    fn record_step_into_missing_or_closed_txn_leaves_no_idem_record() {
+        let mut mgr = TxnManager::new();
+        // Missing transaction.
+        let err = mgr.record_step(9_999, step("cal.create", Compensability::Full, "k-missing", 0));
+        assert_eq!(err, Err(TxnError::NotFound { id: 9_999 }));
+        assert_eq!(mgr.lookup_idempotent("k-missing"), None, "no phantom idempotency record");
+
+        // Closed (aborted) transaction.
+        let txn = mgr.begin("agent", vec![], 0);
+        mgr.abort(txn).unwrap();
+        let err = mgr.record_step(txn, step("cal.create", Compensability::Full, "k-closed", 0));
+        assert_eq!(err, Err(TxnError::WrongState { id: txn, state: TxnState::Aborted }));
+        assert_eq!(mgr.lookup_idempotent("k-closed"), None);
+        assert!(mgr.get(txn).unwrap().applied.is_empty(), "step was not booked");
+    }
+
+    #[test]
+    fn empty_idempotency_key_is_never_recorded_or_matched() {
+        let mut mgr = TxnManager::new();
+        let txn = mgr.begin("agent", vec![], 0);
+        mgr.record_step(txn, step("cal.create", Compensability::Full, "", 0)).unwrap();
+        assert_eq!(mgr.lookup_idempotent(""), None, "empty key means no idempotency requested");
+        assert_eq!(mgr.get(txn).unwrap().applied.len(), 1, "the step itself is still booked");
+    }
+
+    #[test]
+    fn check_actable_requires_own_in_flight_txn() {
+        let mut mgr = TxnManager::new();
+        let txn = mgr.begin("agent", vec![], 0);
+        assert!(mgr.check_actable(txn, "agent").is_ok());
+        assert!(matches!(mgr.check_actable(txn, "other"), Err(TxnError::WrongAgent { .. })));
+        assert_eq!(mgr.check_actable(9_999, "agent"), Err(TxnError::NotFound { id: 9_999 }));
+        mgr.abort(txn).unwrap();
+        assert_eq!(
+            mgr.check_actable(txn, "agent"),
+            Err(TxnError::WrongState { id: txn, state: TxnState::Aborted })
+        );
     }
 }

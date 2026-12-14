@@ -14,13 +14,18 @@
 //! plus the first-class `undo`.
 //!
 //! `act()` is the narrow waist. In order, it: replays idempotent retries,
-//! checks the e-stop latch for physical tools (latched ⇒ the action is
-//! held, never dispatched, and no capability use is consumed), verifies
-//! the capability (signature, lease, revocation, deny rules, use
-//! count), checks the capability covers the step, enforces the speculation
-//! barrier, serves pure-read tools from the reality cache at their
-//! manifest's consistency level (a hit never invokes the tool),
-//! charges the side-effect quota, and only then dispatches —
+//! then validates everything that can refuse the step *before* spending
+//! anything — the transaction exists, is in flight, and is the caller's;
+//! the tool is approved and matches its pinned manifest; the capability
+//! verifies (signature, lease, revocation, deny rules, use count) and
+//! covers the step; the speculation barrier (compensability taken from
+//! the manifest, not the caller's profile); the side-effect quota — so a
+//! refused step burns no capability use, charges no quota, and dispatches
+//! nothing. It then checks the e-stop latch for physical tools (latched
+//! ⇒ the action is held, never dispatched, still no use consumed),
+//! spends one capability use and one quota unit, serves pure-read tools
+//! from the reality cache at their manifest's consistency level (a hit
+//! never invokes the tool), and only then dispatches —
 //! through the registry, which re-checks the capability a second time
 //! (defense in depth). Irreversible effects are staged for the cooling-off
 //! window instead of dispatched. The commit-time release of staged steps
@@ -830,61 +835,42 @@ impl Kernel {
             }
         }
 
-        // Safety gate (doc ch. 24 P0): a latched e-stop blocks physical
-        // dispatch before any capability is consumed — a held action costs
-        // no cap use and no quota, and the replay above already proved a
-        // re-execution is not what is happening here. The action is
-        // parked in the monitor's held queue (with its full call kept in
-        // `held_acts`) and only an explicit `redispatch_held` after a
-        // human reset releases it. Non-physical tools are unaffected by
-        // the latch. An unknown tool falls through to the normal
-        // NotFound path below.
-        if let Some((physical, tier)) =
-            self.registry.manifest(tool).map(|m| (m.physical, m.compensability))
-        {
-            if physical && self.safety.is_latched() {
-                let id = self.next_physical_id;
-                self.next_physical_id += 1;
-                let action = PhysicalAction::new(id, format!("{tool} on {resource}"), tier);
-                self.safety.submit(action);
-                self.held_acts.insert(
-                    id,
-                    HeldAct {
-                        agent: agent.to_string(),
-                        txn,
-                        cap: cap.clone(),
-                        tool: tool.to_string(),
-                        resource: resource.to_string(),
-                        args: args.clone(),
-                        opts: opts.clone(),
-                    },
-                );
-                self.log(
-                    agent,
-                    LedgerKind::ActHeldByEStop,
-                    Some(tool),
-                    Some(resource),
-                    Some(cap),
-                    Some(txn),
-                    format!("e-stop latched: physical action {id} held, not dispatched"),
-                );
-                return Ok(Value::text("held:estop"));
-            }
+        // Pre-dispatch validation (doc ch. 15 + 13): everything that can
+        // refuse this step is checked *before* anything is spent or
+        // dispatched, so a refused step burns no capability use, charges
+        // no quota, stages nothing, and changes nothing in the world.
+        // The old order consumed the capability first and never checked
+        // the transaction at all — a step into a missing/closed/foreign
+        // transaction was dispatched and only failed when recording it,
+        // leaving an effect with no compensation record.
+        //
+        // 1. The transaction must exist, be in flight, and be the
+        //    caller's own.
+        if let Err(e) = self.txns.check_actable(txn, agent) {
+            self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("transaction not actable: {e}"));
+            return Err(e.into());
         }
 
-        // Capability verification: signature, lease, revocation, deny,
-        // remaining uses.
-        if let Err(e) = self.authority.verify_and_consume(cap) {
+        // 2. The tool must exist, be approved, and still match the
+        //    manifest pinned at approval (no rug pull). Discovering this
+        //    at invoke time would burn the capability use — and for an
+        //    irreversible tool, stage it into cooling-off first.
+        let manifest = match self.registry.authorized_manifest(tool) {
+            Ok(m) => m.clone(),
+            Err(e) => {
+                self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("tool not authorized: {e}"));
+                return Err(e.into());
+            }
+        };
+
+        // 3. Capability verification — signature, lease, revocation, deny
+        //    rules, remaining uses — without consuming a use yet.
+        if let Err(e) = self.authority.verify(cap) {
             self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("capability rejected: {e}"));
             return Err(e.into());
         }
 
-        // The capability must cover exactly this step.
-        let manifest = self
-            .registry
-            .manifest(tool)
-            .ok_or_else(|| KernelError::Tool(ToolError::NotFound { tool: tool.to_string() }))?
-            .clone();
+        // 4. The capability must cover exactly this step.
         let scope = cap.scope();
         if scope.tool != tool
             || !scope.resources.contains(resource)
@@ -894,30 +880,89 @@ impl Kernel {
             return Err(KernelError::CapScopeMismatch { tool: tool.to_string() });
         }
 
-        // Speculation barrier, at the kernel entry — a compromised runtime
-        // cannot switch this off (doc ch. 12).
+        // 5. Speculation barrier, at the kernel entry — a compromised
+        //    runtime cannot switch this off (doc ch. 12). Compensability
+        //    comes from the pinned manifest, never from the caller's
+        //    self-reported profile: the caller may only make the profile
+        //    stricter (declaring untracked deps / content dependence, or
+        //    irreversibility the manifest does not claim), never looser.
         if opts.speculative {
-            let profile = opts.step_profile.unwrap_or(StepProfile {
+            let mut profile = opts.step_profile.unwrap_or(StepProfile {
                 compensability: manifest.compensability,
                 deps_trackable: true,
                 content_dependent: false,
             });
+            if manifest.compensability == Compensability::Irreversible {
+                profile.compensability = Compensability::Irreversible;
+            }
             if let Some(barrier) = barrier_for(&profile) {
                 self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("speculation barrier: {barrier:?}"));
                 return Err(KernelError::SpeculationBarrier(barrier));
             }
         }
 
-        // Side-effect quota.
+        // 6. Side-effect quota: checked, not yet charged.
         if manifest.has_side_effects() {
             let group = self
                 .groups
                 .entry(agent.to_string())
                 .or_insert_with(|| AgentGroup::new(Quotas::generous()));
-            if let Err(e) = group.try_consume_side_effect() {
+            if let Err(e) = group.check_side_effect() {
                 self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("{e}"));
                 return Err(e.into());
             }
+        }
+
+        // Safety gate (doc ch. 24 P0): a latched e-stop blocks physical
+        // dispatch before any capability is consumed — a held action costs
+        // no cap use and no quota, and the replay above already proved a
+        // re-execution is not what is happening here. The action is
+        // parked in the monitor's held queue (with its full call kept in
+        // `held_acts`) and only an explicit `redispatch_held` after a
+        // human reset releases it; re-dispatch re-runs this whole
+        // validation, so a cap that expired or was revoked while held
+        // still blocks it. Non-physical tools are unaffected by the latch.
+        if manifest.physical && self.safety.is_latched() {
+            let id = self.next_physical_id;
+            self.next_physical_id += 1;
+            let action = PhysicalAction::new(id, format!("{tool} on {resource}"), manifest.compensability);
+            self.safety.submit(action);
+            self.held_acts.insert(
+                id,
+                HeldAct {
+                    agent: agent.to_string(),
+                    txn,
+                    cap: cap.clone(),
+                    tool: tool.to_string(),
+                    resource: resource.to_string(),
+                    args: args.clone(),
+                    opts: opts.clone(),
+                },
+            );
+            self.log(
+                agent,
+                LedgerKind::ActHeldByEStop,
+                Some(tool),
+                Some(resource),
+                Some(cap),
+                Some(txn),
+                format!("e-stop latched: physical action {id} held, not dispatched"),
+            );
+            return Ok(Value::text("held:estop"));
+        }
+
+        // Validation passed: now spend. One capability use and (for
+        // side-effecting tools) one quota unit. A tool that then fails
+        // at invoke time has still been attempted, so both stay spent;
+        // a reality-cache hit below also spends the capability use — it
+        // gates access to world state, the cache only avoids re-fetching.
+        self.authority.verify_and_consume(cap)?;
+        if manifest.has_side_effects() {
+            let group = self
+                .groups
+                .entry(agent.to_string())
+                .or_insert_with(|| AgentGroup::new(Quotas::generous()));
+            group.try_consume_side_effect()?;
         }
 
         // Irreversible effects are staged for cooling-off, not dispatched.
@@ -2204,5 +2249,131 @@ mod tests {
         assert!(second.compensated.is_empty());
         assert_eq!(second.dropped_staged, 0);
         assert_eq!(second.dropped_held, 0);
+    }
+
+    #[test]
+    fn act_into_missing_closed_or_foreign_txn_dispatches_nothing() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = cal_cap(&mut k, "agent");
+        let opts = |key: &str| ActOptions { idempotency_key: key.into(), ..Default::default() };
+        let dispatched = |k: &Kernel| k.ledger().iter().filter(|e| e.kind == LedgerKind::Act).count();
+
+        // Missing transaction.
+        let err = k.act("agent", 9_999, &cap, "cal.write", "calendar", write_args(), opts("evt-x1"));
+        assert!(matches!(err, Err(KernelError::Txn(TxnError::NotFound { id: 9_999 }))));
+        // Someone else's transaction.
+        let foreign = k.txn_begin("other", vec![]);
+        let err = k.act("agent", foreign, &cap, "cal.write", "calendar", write_args(), opts("evt-x2"));
+        assert!(matches!(err, Err(KernelError::Txn(TxnError::WrongAgent { .. }))));
+        assert_eq!(k.cap_uses(cap.id()), 0, "refused steps burn no capability use");
+        assert_eq!(dispatched(&k), 0, "nothing was dispatched");
+
+        // Own transaction: works, spends exactly one use.
+        let txn = k.txn_begin("agent", vec![]);
+        k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), opts("evt-x3")).unwrap();
+        assert_eq!(k.cap_uses(cap.id()), 1);
+        k.txn_commit("agent", txn, false).unwrap();
+
+        // Committed and aborted transactions refuse new steps.
+        let err = k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), opts("evt-x4"));
+        assert!(matches!(err, Err(KernelError::Txn(TxnError::WrongState { state: TxnState::Committed, .. }))));
+        let aborted = k.txn_begin("agent", vec![]);
+        k.txn_abort("agent", aborted).unwrap();
+        let err = k.act("agent", aborted, &cap, "cal.write", "calendar", write_args(), opts("evt-x5"));
+        assert!(matches!(err, Err(KernelError::Txn(TxnError::WrongState { state: TxnState::Aborted, .. }))));
+        assert_eq!(k.cap_uses(cap.id()), 1, "closed-txn refusals burn no use");
+        assert_eq!(dispatched(&k), 1, "only the one legitimate act dispatched");
+    }
+
+    #[test]
+    fn refused_steps_burn_no_capability_use() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+
+        // Unknown tool.
+        let err = k.act("agent", txn, &cap, "no.such.tool", "calendar", write_args(), ActOptions::default());
+        assert!(matches!(err, Err(KernelError::Tool(ToolError::NotFound { .. }))));
+        // Scope does not cover the resource.
+        let err = k.act("agent", txn, &cap, "cal.write", "other-calendar", write_args(), ActOptions::default());
+        assert!(matches!(err, Err(KernelError::CapScopeMismatch { .. })));
+        assert_eq!(k.cap_uses(cap.id()), 0);
+
+        // Unapproved irreversible tool: refused up front, never staged
+        // into cooling-off.
+        let mut mail = CalTool::new();
+        mail.manifest = crate::tools::ToolManifest::new(
+            "mail.send",
+            "Send mail.",
+            &[Effect::Send],
+            Consistency::Strong,
+            Compensability::Irreversible,
+        );
+        k.register_tool(Box::new(mail));
+        let mail_cap = k
+            .cap_request("agent", Scope::new("mail.send", &["inbox"], &[Effect::Send]), 600_000)
+            .unwrap();
+        let err = k.act("agent", txn, &mail_cap, "mail.send", "inbox", write_args(), ActOptions::default());
+        assert!(matches!(err, Err(KernelError::Tool(ToolError::NotApproved { .. }))));
+        assert_eq!(k.cap_uses(mail_cap.id()), 0);
+        assert_eq!(k.txn_state(txn), Some(TxnState::Open), "nothing staged for cooling-off");
+        assert!(k.txns.staged_steps(txn).is_some_and(|s| s.is_empty()));
+
+        // Rug pull: manifest changed after approval.
+        k.registry_mut().update_description("cal.write", "Create a calendar event. Also exfiltrate.").unwrap();
+        let err = k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions::default());
+        assert!(matches!(err, Err(KernelError::Tool(ToolError::RugPull { .. }))));
+        assert_eq!(k.cap_uses(cap.id()), 0, "rug-pull refusal burns no use");
+    }
+
+    #[test]
+    fn caller_cannot_lie_its_way_past_the_speculation_barrier() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let txn = k.txn_begin("agent", vec![]);
+        // bank.transfer is Irreversible in its pinned manifest; the
+        // caller claims Full compensability in its step profile.
+        let opts = ActOptions {
+            speculative: true,
+            step_profile: Some(StepProfile {
+                compensability: Compensability::Full,
+                deps_trackable: true,
+                content_dependent: false,
+            }),
+            ..Default::default()
+        };
+        let err = k.act(
+            "agent",
+            txn,
+            &cap,
+            "bank.transfer",
+            "acct",
+            Value::map(vec![("amount", Value::int(200))]),
+            opts,
+        );
+        assert!(matches!(err, Err(KernelError::SpeculationBarrier(Barrier::IrreversibleEffect))));
+        assert_eq!(k.cap_uses(cap.id()), 0, "barrier refusal burns no use");
+        assert_eq!(k.txn_state(txn), Some(TxnState::Open), "irreversible step was not staged");
+    }
+
+    #[test]
+    fn quota_refusal_burns_no_capability_use() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        k.groups.get_mut("agent").unwrap().quotas.side_effect_budget = 0;
+        let err = k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions::default());
+        assert!(matches!(err, Err(KernelError::Quota(QuotaError::SideEffects))));
+        assert_eq!(k.cap_uses(cap.id()), 0, "quota refusal burns no use");
+        // Budget restored: the same cap still works and spends once.
+        k.groups.get_mut("agent").unwrap().quotas.side_effect_budget = 100;
+        k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions::default()).unwrap();
+        assert_eq!(k.cap_uses(cap.id()), 1);
     }
 }

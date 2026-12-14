@@ -407,6 +407,16 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// The manifest of a tool that may currently be dispatched: registered,
+    /// approved, and byte-for-byte the manifest pinned at approval. The
+    /// kernel consults this *before* consuming a capability use or staging
+    /// an irreversible step (doc ch. 13/15) — an unapproved or rug-pulled
+    /// tool must be refused up front, not discovered at invoke time after
+    /// the use is burned (or worse, after cooling-off staging).
+    pub fn authorized_manifest(&self, name: &str) -> Result<&ToolManifest, ToolError> {
+        self.check_authorized(name)
+    }
+
     fn check_authorized(&self, name: &str) -> Result<&ToolManifest, ToolError> {
         let manifest = self.manifest(name).ok_or_else(|| ToolError::NotFound { tool: name.to_string() })?;
         if !self.approved.contains(name) {
