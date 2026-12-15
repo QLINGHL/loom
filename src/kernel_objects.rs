@@ -55,7 +55,10 @@ use crate::memory::{FactCategory, Memory, MemoryError, Provenance, Recall};
 use crate::schedulers::{AgentGroup, QuotaError, Quotas};
 use crate::taint::{Tainted, TrustLabel};
 use crate::trace::{DecisionKind, DecisionTrace, ModelParams};
-use crate::transactions::{compensation_status, AppliedStep, CompStatus, TxnManager};
+use crate::transactions::{
+    compensation_status, idempotency_fingerprint, AppliedStep, CompStatus, IdemCheck, TxnError,
+    TxnManager,
+};
 use crate::typesys::{Compensability, Effect};
 use crate::{Clock, Value};
 use std::collections::HashMap;
@@ -75,6 +78,9 @@ pub enum KernelObjectsError {
     Quota(QuotaError),
     Cap(CapError),
     Memory(MemoryError),
+    /// Idempotency-key refusal from the transaction layer: the key
+    /// named a different step, or its effect was rolled back (ch. 15).
+    Txn(TxnError),
     /// The intent is in a terminal state, so the requested transition is
     /// meaningless.
     IntentTerminal { id: u64, state: IntentState },
@@ -99,6 +105,7 @@ impl std::fmt::Display for KernelObjectsError {
             KernelObjectsError::Quota(e) => write!(f, "{e}"),
             KernelObjectsError::Cap(e) => write!(f, "capability error: {e}"),
             KernelObjectsError::Memory(e) => write!(f, "memory error: {e}"),
+            KernelObjectsError::Txn(e) => write!(f, "transaction error: {e}"),
             KernelObjectsError::IntentTerminal { id, state } => {
                 write!(f, "intent {id} is terminal ({state:?})")
             }
@@ -135,6 +142,12 @@ impl From<CapError> for KernelObjectsError {
 impl From<MemoryError> for KernelObjectsError {
     fn from(e: MemoryError) -> Self {
         KernelObjectsError::Memory(e)
+    }
+}
+
+impl From<TxnError> for KernelObjectsError {
+    fn from(e: TxnError) -> Self {
+        KernelObjectsError::Txn(e)
     }
 }
 
@@ -812,24 +825,32 @@ impl KernelObjects {
     // -- act / effect booking -------------------------------------------------
 
     /// `act(cap, args) -> txn` (ch. 8), as far as the object layer goes:
-    /// book one world change. A repeated idempotency key replays the first
-    /// result instead of dispatching again, and charges no quota. A fresh
-    /// side effect charges the agent's side-effect quota before it is
-    /// booked. The actual tool dispatch stays in `Kernel::act`.
+    /// book one world change. A repeated idempotency key *for the same
+    /// step* (agent/tool/resource/args fingerprint, ch. 15) replays the
+    /// first result instead of dispatching again, and charges no quota;
+    /// the same key naming a different step conflicts, and a key whose
+    /// effect was undone is burned. A fresh side effect charges the
+    /// agent's side-effect quota before it is booked. The actual tool
+    /// dispatch stays in `Kernel::act`.
     pub fn apply_effect(
         &mut self,
         agent_id: &str,
         spec: EffectSpec,
     ) -> Result<EffectOutcome, KernelObjectsError> {
         let key: String = spec.idempotency_key.clone();
-        if let Some(result) = self.txns.lookup_idempotent(&key) {
-            let effect_id = self
-                .effects
-                .values()
-                .find(|e| e.idempotency_key == key)
-                .map(|e| e.id)
-                .unwrap_or(0);
-            return Ok(EffectOutcome::Replayed { effect_id, result });
+        let fingerprint =
+            idempotency_fingerprint(agent_id, &spec.tool, &spec.resource, &spec.args);
+        match self.txns.check_idempotent(&key, &fingerprint)? {
+            IdemCheck::Fresh => {}
+            IdemCheck::Replay(result) | IdemCheck::Pending(result) => {
+                let effect_id = self
+                    .effects
+                    .values()
+                    .find(|e| e.idempotency_key == key)
+                    .map(|e| e.id)
+                    .unwrap_or(0);
+                return Ok(EffectOutcome::Replayed { effect_id, result });
+            }
         }
         if !self.agents.contains_key(agent_id) {
             return Err(KernelObjectsError::UnknownAgent { id: agent_id.to_string() });
@@ -884,6 +905,10 @@ impl KernelObjects {
             CompStatus::Yes => {
                 let effect = self.effects.get_mut(&id).expect("effect checked above");
                 effect.state = EffectState::Compensated;
+                // The receipt no longer describes the world: burn the
+                // key so a retry cannot replay a compensated effect.
+                let key = effect.idempotency_key.clone();
+                self.txns.mark_idempotent_rolled_back(&key);
                 self.record_trace("kernel", DecisionKind::Abort, format!("effect {id} undone (compensation ran)"));
                 Ok(())
             }
@@ -1198,8 +1223,9 @@ mod tests {
             EffectOutcome::Applied { effect_id, result } => (effect_id, result),
             EffectOutcome::Replayed { .. } => panic!("first apply must not replay"),
         };
-        // Same key again: replayed, same result, no extra side-effect
-        // charge — the tiny budget (1) would otherwise refuse it.
+        // Same key, same step again: replayed, same result, no extra
+        // side-effect charge — the tiny budget (1) would otherwise
+        // refuse it.
         let second = ko
             .apply_effect(
                 "a1",
@@ -1208,7 +1234,7 @@ mod tests {
                     Effect::Write,
                     "send-mail",
                     "inbox",
-                    Value::text("hi again"),
+                    Value::text("hi"),
                     Compensability::Full,
                     Some("retract mail".to_string()),
                 ),
@@ -1216,6 +1242,24 @@ mod tests {
             .unwrap();
         assert_eq!(second, EffectOutcome::Replayed { effect_id: id, result });
         assert_eq!(ko.agent("a1").unwrap().group_state.used_side_effects, 1);
+        // Same key, *different* step: conflict, never a replay of the
+        // first result for an effect that did not run (ch. 15).
+        let conflict = ko.apply_effect(
+            "a1",
+            EffectSpec::new(
+                "idem-mail-1",
+                Effect::Write,
+                "send-mail",
+                "inbox",
+                Value::text("hi again"),
+                Compensability::Full,
+                Some("retract mail".to_string()),
+            ),
+        );
+        assert!(matches!(
+            conflict,
+            Err(KernelObjectsError::Txn(TxnError::IdempotencyConflict { .. }))
+        ));
     }
 
     #[test]

@@ -8,7 +8,13 @@
 //!
 //! * **Idempotency.** A retried step with an already-seen key returns the
 //!   recorded result without re-executing (agent retry loops cannot
-//!   double-order).
+//!   double-order). The key is *bound* to the step it first named —
+//!   (agent, tool, resource, args) fingerprint — so the same key carrying
+//!   a different step is a conflict, never a replay of someone else's
+//!   result; a key whose effect was rolled back (abort/undo) is burned
+//!   rather than replaying a success the world no longer holds; and a
+//!   step still pending (cooling-off staging, e-stop hold) already owns
+//!   its key, so a retry during the window cannot stage or hold it twice.
 //! * **Saga compensation.** Aborting runs compensations in exact reverse
 //!   order of application.
 //! * **Cooling-off.** Irreversible effects are never dispatched at `act()`
@@ -104,6 +110,17 @@ pub enum TxnError {
     WrongAgent { id: u64, owner: String, agent: String },
     PreconditionFailed { name: String },
     CoolingOffActive { remaining_ms: u64 },
+    /// The idempotency key was already used for a *different* step
+    /// (different agent/tool/resource/args fingerprint). Replaying the
+    /// first result would report success for an effect that never ran —
+    /// and leak that result to whoever guessed the key — so the reuse
+    /// is refused outright; the caller must pick a fresh key.
+    IdempotencyConflict { key: String },
+    /// The step this key named was rolled back (its transaction aborted
+    /// or was undone). The recorded result no longer describes the
+    /// world, so it is never replayed; the key is burned and a retry
+    /// must use a fresh key (which makes the re-execution explicit).
+    IdempotencyRolledBack { key: String },
 }
 
 impl std::fmt::Display for TxnError {
@@ -120,13 +137,72 @@ impl std::fmt::Display for TxnError {
             TxnError::CoolingOffActive { remaining_ms } => {
                 write!(f, "irreversible effect is in its cooling-off window ({remaining_ms} ms left)")
             }
+            TxnError::IdempotencyConflict { key } => {
+                write!(f, "idempotency key {key} was already used for a different step")
+            }
+            TxnError::IdempotencyRolledBack { key } => {
+                write!(f, "idempotency key {key} named an effect that was rolled back; use a fresh key")
+            }
         }
     }
 }
 impl std::error::Error for TxnError {}
 
+/// Lifecycle of an idempotency key. `Pending` covers steps accepted but
+/// not yet dispatched (cooling-off staging, e-stop hold): the key is
+/// already owned, so a retry replays the pending receipt instead of
+/// staging/holding a second copy that would dispatch twice.
+/// `RolledBack` keys are burned: their receipt no longer describes the
+/// world and must never replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdemState {
+    Pending,
+    Applied,
+    RolledBack,
+}
+
 struct IdemRecord {
-    result: Value,
+    /// Fingerprint of the step the key first named (see
+    /// [`idempotency_fingerprint`]).
+    fingerprint: String,
+    /// Transaction the step was booked (or staged/held) under.
+    txn: u64,
+    state: IdemState,
+    /// What a faithful retry gets back: the pending receipt while
+    /// pending, the recorded result once applied.
+    receipt: Value,
+}
+
+/// Verdict of [`TxnManager::check_idempotent`] for a presented key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IdemCheck {
+    /// Key never seen (or empty): proceed as a fresh step.
+    Fresh,
+    /// Same key, same step, still pending (staged/held): return the
+    /// pending receipt; do not stage/hold/dispatch again. The one
+    /// legitimate exception is the kernel's explicit re-dispatch of a
+    /// held action, which proceeds *through* this state.
+    Pending(Value),
+    /// Same key, same step, already applied: return the recorded
+    /// result; never re-execute.
+    Replay(Value),
+}
+
+/// Fingerprint binding an idempotency key to the exact step it names:
+/// agent, tool, resource and args, length-prefixed so field boundaries
+/// cannot be smuggled (`("ab","c")` vs `("a","bc")`). Args use
+/// [`Value::canonical`], which is order-independent for maps.
+pub fn idempotency_fingerprint(agent: &str, tool: &str, resource: &str, args: &Value) -> String {
+    format!(
+        "{}:{}|{}:{}|{}:{}|{}",
+        agent.len(),
+        agent,
+        tool.len(),
+        tool,
+        resource.len(),
+        resource,
+        args.canonical()
+    )
 }
 
 pub struct TxnManager {
@@ -224,14 +300,142 @@ impl TxnManager {
         }
     }
 
-    /// Result of an already-executed idempotency key, if any. Callers must
-    /// consult this before dispatching a step. The empty key means "no
-    /// idempotency requested" and never matches.
-    pub fn lookup_idempotent(&self, key: &str) -> Option<Value> {
+    /// Consult a presented idempotency key before dispatching, staging
+    /// or holding a step. The key only replays for the *same* step
+    /// (fingerprint match, which includes the agent — a key is not a
+    /// bearer token for another agent's result); a different step under
+    /// a seen key is [`TxnError::IdempotencyConflict`], and a key whose
+    /// effect was rolled back is [`TxnError::IdempotencyRolledBack`].
+    /// The empty key means "no idempotency requested" and is always
+    /// fresh.
+    pub fn check_idempotent(&self, key: &str, fingerprint: &str) -> Result<IdemCheck, TxnError> {
         if key.is_empty() {
-            return None;
+            return Ok(IdemCheck::Fresh);
         }
-        self.idem.get(key).map(|r| r.result.clone())
+        match self.idem.get(key) {
+            None => Ok(IdemCheck::Fresh),
+            Some(rec) if rec.fingerprint != fingerprint => {
+                Err(TxnError::IdempotencyConflict { key: key.to_string() })
+            }
+            Some(rec) => match rec.state {
+                IdemState::Pending => Ok(IdemCheck::Pending(rec.receipt.clone())),
+                IdemState::Applied => Ok(IdemCheck::Replay(rec.receipt.clone())),
+                IdemState::RolledBack => {
+                    Err(TxnError::IdempotencyRolledBack { key: key.to_string() })
+                }
+            },
+        }
+    }
+
+    /// Claim `key` for a step accepted but not yet dispatched (e-stop
+    /// hold; cooling-off staging claims via `stage_irreversible`), so a
+    /// retry during the window replays `receipt` instead of queueing a
+    /// second copy. Re-claiming the same pending step is a no-op; a
+    /// different step, an already-applied step, or a burned key is
+    /// refused. The empty key claims nothing.
+    pub fn register_pending(
+        &mut self,
+        key: &str,
+        fingerprint: &str,
+        txn: u64,
+        receipt: Value,
+    ) -> Result<(), TxnError> {
+        if key.is_empty() {
+            return Ok(());
+        }
+        match self.idem.get(key) {
+            None => {
+                self.idem.insert(
+                    key.to_string(),
+                    IdemRecord {
+                        fingerprint: fingerprint.to_string(),
+                        txn,
+                        state: IdemState::Pending,
+                        receipt,
+                    },
+                );
+                Ok(())
+            }
+            Some(rec) if rec.fingerprint != fingerprint => {
+                Err(TxnError::IdempotencyConflict { key: key.to_string() })
+            }
+            Some(rec) => match rec.state {
+                IdemState::Pending => Ok(()),
+                IdemState::Applied => {
+                    Err(TxnError::IdempotencyConflict { key: key.to_string() })
+                }
+                IdemState::RolledBack => {
+                    Err(TxnError::IdempotencyRolledBack { key: key.to_string() })
+                }
+            },
+        }
+    }
+
+    /// Record the receipt of an applied step that books no transaction
+    /// step of its own (a reality-cache hit: no effect to compensate,
+    /// but the key still names this exact read, so reuse for a
+    /// different step must conflict). Same refusal rules as
+    /// [`TxnManager::register_pending`]; a pending claim for the same
+    /// step upgrades to applied.
+    pub fn register_applied_receipt(
+        &mut self,
+        key: &str,
+        fingerprint: &str,
+        txn: u64,
+        receipt: Value,
+    ) -> Result<(), TxnError> {
+        if key.is_empty() {
+            return Ok(());
+        }
+        match self.idem.get_mut(key) {
+            None => {
+                self.idem.insert(
+                    key.to_string(),
+                    IdemRecord {
+                        fingerprint: fingerprint.to_string(),
+                        txn,
+                        state: IdemState::Applied,
+                        receipt,
+                    },
+                );
+                Ok(())
+            }
+            Some(rec) if rec.fingerprint != fingerprint => {
+                Err(TxnError::IdempotencyConflict { key: key.to_string() })
+            }
+            Some(rec) => match rec.state {
+                IdemState::Pending => {
+                    rec.state = IdemState::Applied;
+                    rec.receipt = receipt;
+                    Ok(())
+                }
+                IdemState::Applied => {
+                    Err(TxnError::IdempotencyConflict { key: key.to_string() })
+                }
+                IdemState::RolledBack => {
+                    Err(TxnError::IdempotencyRolledBack { key: key.to_string() })
+                }
+            },
+        }
+    }
+
+    /// Release a *pending* claim without dispatching it (a held action
+    /// the operator dropped, or one dropped by cap revocation): the
+    /// step never reached the world, so its key is free again. Applied
+    /// and rolled-back records are untouched.
+    pub fn release_pending(&mut self, key: &str) {
+        if matches!(self.idem.get(key), Some(rec) if rec.state == IdemState::Pending) {
+            self.idem.remove(key);
+        }
+    }
+
+    /// Burn a key whose effect was compensated outside the transaction
+    /// state machine (the kernel-object layer's per-effect undo): the
+    /// receipt must never replay again.
+    pub fn mark_idempotent_rolled_back(&mut self, key: &str) {
+        if let Some(rec) = self.idem.get_mut(key) {
+            rec.state = IdemState::RolledBack;
+        }
     }
 
     /// Record a freshly dispatched step (and its idempotency key). The
@@ -241,16 +445,56 @@ impl TxnManager {
     /// a result whose effect was never booked into any transaction.
     /// The empty key is not recorded.
     pub fn record_step(&mut self, id: u64, step: AppliedStep) -> Result<(), TxnError> {
-        let txn = self.txns.get_mut(&id).ok_or(TxnError::NotFound { id })?;
+        let txn = self.txns.get(&id).ok_or(TxnError::NotFound { id })?;
         match txn.state {
             TxnState::Open | TxnState::PendingCoolingOff => {}
             state => return Err(TxnError::WrongState { id, state }),
         }
         if !step.idempotency_key.is_empty() {
-            self.idem
-                .insert(step.idempotency_key.clone(), IdemRecord { result: step.result.clone() });
+            // Bind the key to this exact step. A pending claim for the
+            // same step (staged/held, now dispatched) upgrades to
+            // applied; anything else under a seen key — a different
+            // step, a second booking of an applied step, a burned
+            // key — is refused *before* the step is booked, so the
+            // transaction never carries an effect its key disowns.
+            let fingerprint =
+                idempotency_fingerprint(&txn.agent, &step.tool, &step.resource, &step.args);
+            match self.idem.get_mut(&step.idempotency_key) {
+                None => {
+                    self.idem.insert(
+                        step.idempotency_key.clone(),
+                        IdemRecord {
+                            fingerprint,
+                            txn: id,
+                            state: IdemState::Applied,
+                            receipt: step.result.clone(),
+                        },
+                    );
+                }
+                Some(rec) if rec.fingerprint != fingerprint => {
+                    return Err(TxnError::IdempotencyConflict {
+                        key: step.idempotency_key.clone(),
+                    });
+                }
+                Some(rec) => match rec.state {
+                    IdemState::Pending => {
+                        rec.state = IdemState::Applied;
+                        rec.txn = id;
+                        rec.receipt = step.result.clone();
+                    }
+                    IdemState::Applied => {
+                        return Err(TxnError::IdempotencyConflict {
+                            key: step.idempotency_key.clone(),
+                        });
+                    }
+                    IdemState::RolledBack => {
+                        return Err(TxnError::IdempotencyRolledBack {
+                            key: step.idempotency_key.clone(),
+                        });
+                    }
+                },
+            }
         }
-        // Re-borrow: the idem insert above needed &mut self.
         self.txns.get_mut(&id).expect("checked above").applied.push(step);
         Ok(())
     }
@@ -264,10 +508,36 @@ impl TxnManager {
         cooling_ms: u64,
         now_ms: u64,
     ) -> Result<(), TxnError> {
-        let txn = self.txns.get_mut(&id).ok_or(TxnError::NotFound { id })?;
+        let txn = self.txns.get(&id).ok_or(TxnError::NotFound { id })?;
         if txn.state != TxnState::Open && txn.state != TxnState::PendingCoolingOff {
             return Err(TxnError::WrongState { id, state: txn.state });
         }
+        // Claim the key at stage time, not at commit: a retry during
+        // the cooling-off window must replay the pending receipt, not
+        // stage a second copy that commit would dispatch twice.
+        // Staging the same key+step into the same transaction again is
+        // that retry reaching here anyway — a no-op, not a duplicate.
+        // (A pending claim from an e-stop hold has no staged entry yet,
+        // so it falls through and stages normally.)
+        if !step.idempotency_key.is_empty()
+            && txn.staged.iter().any(|s| s.idempotency_key == step.idempotency_key)
+        {
+            let fingerprint =
+                idempotency_fingerprint(&txn.agent, &step.tool, &step.resource, &step.args);
+            return match self.check_idempotent(&step.idempotency_key, &fingerprint)? {
+                IdemCheck::Pending(_) => Ok(()),
+                _ => Err(TxnError::IdempotencyConflict { key: step.idempotency_key.clone() }),
+            };
+        }
+        let fingerprint =
+            idempotency_fingerprint(&txn.agent, &step.tool, &step.resource, &step.args);
+        self.register_pending(
+            &step.idempotency_key,
+            &fingerprint,
+            id,
+            Value::text("pending:cooling-off"),
+        )?;
+        let txn = self.txns.get_mut(&id).expect("checked above");
         txn.staged.push(step);
         txn.state = TxnState::PendingCoolingOff;
         let deadline = now_ms + cooling_ms;
@@ -330,7 +600,18 @@ impl TxnManager {
         txn.state = TxnState::Aborted;
         txn.staged.clear();
         txn.cooling_deadline_ms = None;
-        Ok(txn.applied.clone())
+        let applied = txn.applied.clone();
+        // Key lifecycle on rollback: applied steps are about to be
+        // compensated, so their keys burn (replaying their receipts
+        // would claim an effect the world no longer holds); pending
+        // claims under this transaction (staged/held, never
+        // dispatched) are freed, so an explicit retry under a fresh
+        // transaction may reuse the key.
+        for step in &applied {
+            self.mark_idempotent_rolled_back(&step.idempotency_key);
+        }
+        self.idem.retain(|_, rec| !(rec.txn == id && rec.state == IdemState::Pending));
+        Ok(applied)
     }
 
     /// The compensation plan for undoing a committed transaction: applied
@@ -348,6 +629,13 @@ impl TxnManager {
     pub fn mark_undone(&mut self, id: u64) -> Result<(), TxnError> {
         let txn = self.txns.get_mut(&id).ok_or(TxnError::NotFound { id })?;
         txn.state = TxnState::Undone;
+        let keys: Vec<String> =
+            txn.applied.iter().map(|s| s.idempotency_key.clone()).collect();
+        // Undo compensated these effects: their keys burn rather than
+        // replaying receipts for a world that was rolled back.
+        for key in &keys {
+            self.mark_idempotent_rolled_back(key);
+        }
         Ok(())
     }
 }
@@ -411,15 +699,16 @@ mod tests {
         let mut world = FakeWorld::default();
         let txn = mgr.begin("agent", vec![], 0);
         let s = step("bank.transfer", Compensability::Irreversible, "order-42", 0);
+        let fp = idempotency_fingerprint("agent", &s.tool, &s.resource, &s.args);
         // First execution.
-        if mgr.lookup_idempotent("order-42").is_none() {
+        if mgr.check_idempotent("order-42", &fp).unwrap() == IdemCheck::Fresh {
             world.apply(&s);
             mgr.record_step(txn, s.clone()).unwrap();
         }
         // Retry with the same key (network flaked, agent retries): no re-apply.
-        let cached = mgr.lookup_idempotent("order-42");
-        assert_eq!(cached, Some(Value::text("ok")));
-        if cached.is_none() {
+        let cached = mgr.check_idempotent("order-42", &fp).unwrap();
+        assert_eq!(cached, IdemCheck::Replay(Value::text("ok")));
+        if cached == IdemCheck::Fresh {
             world.apply(&s);
         }
         assert_eq!(world.apply_count, 1, "the transfer must happen exactly once");
@@ -575,14 +864,18 @@ mod tests {
         // Missing transaction.
         let err = mgr.record_step(9_999, step("cal.create", Compensability::Full, "k-missing", 0));
         assert_eq!(err, Err(TxnError::NotFound { id: 9_999 }));
-        assert_eq!(mgr.lookup_idempotent("k-missing"), None, "no phantom idempotency record");
+        assert_eq!(
+            mgr.check_idempotent("k-missing", "any").unwrap(),
+            IdemCheck::Fresh,
+            "no phantom idempotency record"
+        );
 
         // Closed (aborted) transaction.
         let txn = mgr.begin("agent", vec![], 0);
         mgr.abort(txn).unwrap();
         let err = mgr.record_step(txn, step("cal.create", Compensability::Full, "k-closed", 0));
         assert_eq!(err, Err(TxnError::WrongState { id: txn, state: TxnState::Aborted }));
-        assert_eq!(mgr.lookup_idempotent("k-closed"), None);
+        assert_eq!(mgr.check_idempotent("k-closed", "any").unwrap(), IdemCheck::Fresh);
         assert!(mgr.get(txn).unwrap().applied.is_empty(), "step was not booked");
     }
 
@@ -591,7 +884,11 @@ mod tests {
         let mut mgr = TxnManager::new();
         let txn = mgr.begin("agent", vec![], 0);
         mgr.record_step(txn, step("cal.create", Compensability::Full, "", 0)).unwrap();
-        assert_eq!(mgr.lookup_idempotent(""), None, "empty key means no idempotency requested");
+        assert_eq!(
+            mgr.check_idempotent("", "any").unwrap(),
+            IdemCheck::Fresh,
+            "empty key means no idempotency requested"
+        );
         assert_eq!(mgr.get(txn).unwrap().applied.len(), 1, "the step itself is still booked");
     }
 
@@ -606,6 +903,116 @@ mod tests {
         assert_eq!(
             mgr.check_actable(txn, "agent"),
             Err(TxnError::WrongState { id: txn, state: TxnState::Aborted })
+        );
+    }
+
+    #[test]
+    fn same_key_different_step_is_conflict_not_replay() {
+        let mut mgr = TxnManager::new();
+        let txn = mgr.begin("agent", vec![], 0);
+        mgr.record_step(txn, step("bank.transfer", Compensability::Full, "pay-9", 0)).unwrap();
+        // Same key, different amount: must not replay the first receipt.
+        let other_args = Value::map(vec![("amount", Value::int(5_000))]);
+        let fp = idempotency_fingerprint("agent", "bank.transfer", "acct", &other_args);
+        assert_eq!(
+            mgr.check_idempotent("pay-9", &fp),
+            Err(TxnError::IdempotencyConflict { key: "pay-9".into() })
+        );
+        // Same key and step, different agent: a key is not a bearer token.
+        let s = step("bank.transfer", Compensability::Full, "pay-9", 0);
+        let fp_other = idempotency_fingerprint("mallory", &s.tool, &s.resource, &s.args);
+        assert!(matches!(
+            mgr.check_idempotent("pay-9", &fp_other),
+            Err(TxnError::IdempotencyConflict { .. })
+        ));
+        // Booking a second, different step under the seen key is refused
+        // and leaves the transaction untouched.
+        let mut dup = step("bank.transfer", Compensability::Full, "pay-9", 0);
+        dup.args = other_args;
+        assert!(matches!(mgr.record_step(txn, dup), Err(TxnError::IdempotencyConflict { .. })));
+        assert_eq!(mgr.get(txn).unwrap().applied.len(), 1);
+    }
+
+    #[test]
+    fn staged_step_owns_its_key_during_cooling_off() {
+        let mut mgr = TxnManager::new();
+        let txn = mgr.begin("agent", vec![], 0);
+        let staged = StagedStep {
+            tool: "bank.transfer".into(),
+            resource: "acct".into(),
+            args: Value::map(vec![("amount", Value::int(50))]),
+            idempotency_key: "pay-10".into(),
+        };
+        mgr.stage_irreversible(txn, staged.clone(), 10_000, 0).unwrap();
+        // A retry during the window sees Pending, and re-staging the
+        // same step is a no-op — commit will dispatch exactly once.
+        let fp = idempotency_fingerprint("agent", &staged.tool, &staged.resource, &staged.args);
+        assert_eq!(
+            mgr.check_idempotent("pay-10", &fp).unwrap(),
+            IdemCheck::Pending(Value::text("pending:cooling-off"))
+        );
+        mgr.stage_irreversible(txn, staged, 10_000, 1_000).unwrap();
+        assert_eq!(mgr.get(txn).unwrap().staged.len(), 1, "no duplicate staged copy");
+        // Dispatch at commit upgrades the claim to a replayable receipt.
+        let released = mgr.begin_commit(txn, 11_000, false).unwrap();
+        assert_eq!(released.len(), 1);
+        mgr.finish_commit(
+            txn,
+            vec![step("bank.transfer", Compensability::Irreversible, "pay-10", 11_000)],
+        )
+        .unwrap();
+        assert_eq!(
+            mgr.check_idempotent("pay-10", &fp).unwrap(),
+            IdemCheck::Replay(Value::text("ok"))
+        );
+    }
+
+    #[test]
+    fn abort_burns_applied_keys_and_frees_pending_ones() {
+        let mut mgr = TxnManager::new();
+        let txn = mgr.begin("agent", vec![], 0);
+        let applied = step("cal.create", Compensability::Full, "evt-9", 0);
+        mgr.record_step(txn, applied.clone()).unwrap();
+        mgr.stage_irreversible(
+            txn,
+            StagedStep {
+                tool: "bank.transfer".into(),
+                resource: "acct".into(),
+                args: Value::Null,
+                idempotency_key: "pay-11".into(),
+            },
+            10_000,
+            0,
+        )
+        .unwrap();
+        mgr.abort(txn).unwrap();
+        // Applied-then-compensated: the receipt must never replay.
+        let fp = idempotency_fingerprint("agent", &applied.tool, &applied.resource, &applied.args);
+        assert_eq!(
+            mgr.check_idempotent("evt-9", &fp),
+            Err(TxnError::IdempotencyRolledBack { key: "evt-9".into() })
+        );
+        // Staged-but-never-dispatched: the key is free for an explicit
+        // retry under a fresh transaction.
+        let fp2 = idempotency_fingerprint("agent", "bank.transfer", "acct", &Value::Null);
+        assert_eq!(mgr.check_idempotent("pay-11", &fp2).unwrap(), IdemCheck::Fresh);
+    }
+
+    #[test]
+    fn undo_burns_the_keys_it_compensated() {
+        let mut mgr = TxnManager::new();
+        let txn = mgr.begin("agent", vec![], 0);
+        let s = step("cal.create", Compensability::Full, "evt-10", 0);
+        mgr.record_step(txn, s.clone()).unwrap();
+        mgr.begin_commit(txn, 0, false).unwrap();
+        mgr.finish_commit(txn, vec![]).unwrap();
+        let fp = idempotency_fingerprint("agent", &s.tool, &s.resource, &s.args);
+        assert!(matches!(mgr.check_idempotent("evt-10", &fp).unwrap(), IdemCheck::Replay(_)));
+        mgr.undo_plan(txn).unwrap();
+        mgr.mark_undone(txn).unwrap();
+        assert_eq!(
+            mgr.check_idempotent("evt-10", &fp),
+            Err(TxnError::IdempotencyRolledBack { key: "evt-10".into() })
         );
     }
 }

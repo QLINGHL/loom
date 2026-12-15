@@ -13,7 +13,12 @@
 //! `txn_abort`, `mem_assert`, `mem_recall`, `watch`, `yield_request`,
 //! plus the first-class `undo`.
 //!
-//! `act()` is the narrow waist. In order, it: replays idempotent retries,
+//! `act()` is the narrow waist. In order, it: replays idempotent retries
+//! (only for the exact step the key first named — agent/tool/resource/
+//! args fingerprint; a different step under a seen key conflicts, a
+//! rolled-back key is burned, and a step still pending in cooling-off
+//! or the e-stop hold already owns its key so a retry cannot queue a
+//! second copy),
 //! then validates everything that can refuse the step *before* spending
 //! anything — the transaction exists, is in flight, and is the caller's;
 //! the tool is approved and matches its pinned manifest; the capability
@@ -45,7 +50,10 @@ use crate::speculation::{barrier_for, Barrier, StepProfile};
 use crate::taint::Tainted;
 use crate::tools::{Tool, ToolError, ToolRegistry};
 use crate::trace::DecisionTrace;
-use crate::transactions::{compensation_status, AppliedStep, CompStatus, StagedStep, TxnError, TxnManager, TxnState};
+use crate::transactions::{
+    compensation_status, idempotency_fingerprint, AppliedStep, CompStatus, IdemCheck, StagedStep,
+    TxnError, TxnManager, TxnState,
+};
 use crate::typesys::{derive_risk, Compensability, Condition, Effect, Facts, Predicate, Risk, TypeChecker};
 use crate::worldcache::{ChangeOutcome, WorldCache};
 use crate::{Clock, Value};
@@ -779,7 +787,10 @@ impl Kernel {
         if self.safety.is_latched() {
             return Ok(Some(Value::text("held:estop")));
         }
-        let result = self.act(
+        // Re-dispatch is the one path allowed *through* the pending
+        // idempotency claim the hold registered: it is the same step
+        // finally proceeding, not a retry queueing a second copy.
+        let result = self.act_inner(
             &held.agent,
             held.txn,
             &held.cap,
@@ -787,6 +798,7 @@ impl Kernel {
             &held.resource,
             held.args.clone(),
             held.opts.clone(),
+            true,
         );
         match result {
             Ok(value) => {
@@ -805,8 +817,13 @@ impl Kernel {
     /// Returns `false` if no held action has that id.
     pub fn drop_held(&mut self, action_id: u64) -> bool {
         let from_monitor = self.safety.drop_held(action_id);
-        let from_kernel = self.held_acts.remove(&action_id).is_some();
-        from_monitor || from_kernel
+        let held = self.held_acts.remove(&action_id);
+        if let Some(held) = &held {
+            // The held step never reached the world: free its
+            // idempotency key so an explicit retry may reuse it.
+            self.txns.release_pending(&held.opts.idempotency_key);
+        }
+        from_monitor || held.is_some()
     }
 
     // -- Primitive: act ------------------------------------------------------------
@@ -826,12 +843,56 @@ impl Kernel {
         args: Value,
         opts: ActOptions,
     ) -> Result<Value, KernelError> {
-        // Idempotent replay: a retry returns the recorded result and never
-        // re-executes (doc ch. 15).
+        self.act_inner(agent, txn, cap, tool, resource, args, opts, false)
+    }
+
+    /// `act` proper. `through_pending` is set only by
+    /// [`Kernel::redispatch_held`]: the held step's own pending
+    /// idempotency claim must not replay-block its explicit
+    /// re-dispatch. Every other caller presenting a pending key gets
+    /// the pending receipt back and queues nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn act_inner(
+        &mut self,
+        agent: &str,
+        txn: u64,
+        cap: &Capability,
+        tool: &str,
+        resource: &str,
+        args: Value,
+        opts: ActOptions,
+        through_pending: bool,
+    ) -> Result<Value, KernelError> {
+        // Idempotent replay (doc ch. 15): a retry of the *same* step
+        // returns the recorded receipt and never re-executes. The key
+        // is bound to the step it first named (agent/tool/resource/
+        // args fingerprint): a different step under a seen key is a
+        // conflict — replaying would report success for an effect
+        // that never ran and leak the first result to whoever
+        // presented the key — and a key whose effect was rolled back
+        // is burned. A step still pending (cooling-off staging,
+        // e-stop hold) already owns its key, so a retry during the
+        // window replays the pending receipt instead of staging or
+        // holding a second copy that would dispatch twice. Replay
+        // spends no capability use and no quota: the effect (or its
+        // pending claim) is already booked.
         if !opts.idempotency_key.is_empty() {
-            if let Some(prev) = self.txns.lookup_idempotent(&opts.idempotency_key) {
-                self.log(agent, LedgerKind::Act, Some(tool), Some(resource), Some(cap), Some(txn), format!("idempotent replay of key {}", opts.idempotency_key));
-                return Ok(prev);
+            let fingerprint = idempotency_fingerprint(agent, tool, resource, &args);
+            match self.txns.check_idempotent(&opts.idempotency_key, &fingerprint) {
+                Ok(IdemCheck::Fresh) => {}
+                Ok(IdemCheck::Replay(prev)) => {
+                    self.log(agent, LedgerKind::Act, Some(tool), Some(resource), Some(cap), Some(txn), format!("idempotent replay of key {}", opts.idempotency_key));
+                    return Ok(prev);
+                }
+                Ok(IdemCheck::Pending(receipt)) if !through_pending => {
+                    self.log(agent, LedgerKind::Act, Some(tool), Some(resource), Some(cap), Some(txn), format!("idempotent retry of pending key {}: already staged/held, nothing queued twice", opts.idempotency_key));
+                    return Ok(receipt);
+                }
+                Ok(IdemCheck::Pending(_)) => {}
+                Err(e) => {
+                    self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("idempotency refused: {e}"));
+                    return Err(e.into());
+                }
             }
         }
 
@@ -923,6 +984,17 @@ impl Kernel {
         // validation, so a cap that expired or was revoked while held
         // still blocks it. Non-physical tools are unaffected by the latch.
         if manifest.physical && self.safety.is_latched() {
+            // Claim the idempotency key for the held step (validation
+            // above already passed, so this cannot conflict): a retry
+            // while held replays "held:estop" instead of parking a
+            // second copy that a later reset would dispatch twice.
+            let fingerprint = idempotency_fingerprint(agent, tool, resource, &args);
+            self.txns.register_pending(
+                &opts.idempotency_key,
+                &fingerprint,
+                txn,
+                Value::text("held:estop"),
+            )?;
             let id = self.next_physical_id;
             self.next_physical_id += 1;
             let action = PhysicalAction::new(id, format!("{tool} on {resource}"), manifest.compensability);
@@ -993,6 +1065,17 @@ impl Kernel {
         if read_only {
             let now = self.clock.now_ms();
             if let Some(hit) = self.world_cache.cached(&cache_key, manifest.consistency, now) {
+                // No transaction step is booked for a cache hit, but
+                // the idempotency key still names this exact read:
+                // record its receipt so reuse for a different step
+                // conflicts instead of silently executing.
+                let fingerprint = idempotency_fingerprint(agent, tool, resource, &args);
+                self.txns.register_applied_receipt(
+                    &opts.idempotency_key,
+                    &fingerprint,
+                    txn,
+                    hit.value.clone(),
+                )?;
                 self.log(
                     agent,
                     LedgerKind::Act,
@@ -1648,6 +1731,121 @@ mod tests {
         k.txn_commit("agent", txn, false).unwrap();
         let plan_len = k.replay(txn).iter().filter(|e| e.kind == LedgerKind::Act).count();
         assert_eq!(plan_len, 2, "one real act + one replay note in the ledger");
+    }
+
+    #[test]
+    fn same_key_different_step_conflicts_and_other_agent_gets_no_replay() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        trust_up(&mut k, "mallory");
+        let cap = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        let opts = ActOptions { idempotency_key: "evt-x".into(), ..Default::default() };
+        k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), opts.clone()).unwrap();
+        // Same key, different args: conflict — the first receipt must
+        // not stand in for an effect that never ran.
+        let other = Value::map(vec![("title", Value::text("Other trip"))]);
+        let err = k.act("agent", txn, &cap, "cal.write", "calendar", other, opts.clone());
+        assert!(matches!(
+            err,
+            Err(KernelError::Txn(TxnError::IdempotencyConflict { .. }))
+        ));
+        // Same key and step, different agent (own cap, own txn): a key
+        // is not a bearer token for another agent's result.
+        let mcap = cal_cap(&mut k, "mallory");
+        let mtxn = k.txn_begin("mallory", vec![]);
+        let err = k.act("mallory", mtxn, &mcap, "cal.write", "calendar", write_args(), opts);
+        assert!(matches!(
+            err,
+            Err(KernelError::Txn(TxnError::IdempotencyConflict { .. }))
+        ));
+    }
+
+    #[test]
+    fn retry_during_cooling_off_stages_once_and_dispatches_once() {
+        let (mut k, clock) = setup();
+        trust_up(&mut k, "agent");
+        let cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let txn = k.txn_begin("agent", vec![]);
+        let args = Value::map(vec![("amount", Value::int(200))]);
+        let opts = ActOptions { idempotency_key: "pay-retry".into(), ..Default::default() };
+        let first = k.act("agent", txn, &cap, "bank.transfer", "acct", args.clone(), opts.clone()).unwrap();
+        // Network flake during the window: the retry replays the
+        // pending receipt and stages nothing twice.
+        let second = k.act("agent", txn, &cap, "bank.transfer", "acct", args.clone(), opts.clone()).unwrap();
+        assert_eq!(first, Value::text("pending:cooling-off"));
+        assert_eq!(second, first);
+        clock.advance(DEFAULT_COOLING_OFF_MS + 1);
+        k.txn_commit("agent", txn, false).unwrap();
+        // Exactly one dispatch: balance 1000 - 200, replayed receipt
+        // is the single result (800), not a second transfer (600).
+        let receipt = k.act("agent", txn, &cap, "bank.transfer", "acct", args, opts).unwrap();
+        assert_eq!(receipt, Value::int(800));
+    }
+
+    #[test]
+    fn retry_while_estop_held_parks_no_second_copy() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        assert!(k.estop_trigger("operator hit the button"));
+        let first = k.act("agent", txn, &cap, "arm.move", "arm", arm_args(), arm_opts("arm-1")).unwrap();
+        let second = k.act("agent", txn, &cap, "arm.move", "arm", arm_args(), arm_opts("arm-1")).unwrap();
+        assert_eq!(first, Value::text("held:estop"));
+        assert_eq!(second, first);
+        assert_eq!(k.held_physical_actions().len(), 1, "retry parked no second copy");
+        // Explicit re-dispatch after reset proceeds through the
+        // pending claim and moves the arm exactly once.
+        let held_id = k.held_physical_actions()[0].id;
+        k.estop_reset("operator").unwrap();
+        let out = k.redispatch_held(held_id).unwrap();
+        assert_eq!(out, Some(Value::text("moved:shelf")));
+        assert!(k.held_physical_actions().is_empty());
+        // A later retry replays the applied receipt, no second move.
+        let replay = k.act("agent", txn, &cap, "arm.move", "arm", arm_args(), arm_opts("arm-1")).unwrap();
+        assert_eq!(replay, Value::text("moved:shelf"));
+    }
+
+    #[test]
+    fn dropping_held_action_frees_its_key() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = arm_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        assert!(k.estop_trigger("stop"));
+        k.act("agent", txn, &cap, "arm.move", "arm", arm_args(), arm_opts("arm-2")).unwrap();
+        let held_id = k.held_physical_actions()[0].id;
+        assert!(k.drop_held(held_id));
+        k.estop_reset("operator").unwrap();
+        // The step never reached the world, so the same key may be
+        // presented again as a fresh act.
+        let out = k.act("agent", txn, &cap, "arm.move", "arm", arm_args(), arm_opts("arm-2")).unwrap();
+        assert_eq!(out, Value::text("moved:shelf"));
+    }
+
+    #[test]
+    fn rolled_back_key_is_burned_not_replayed() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let cap = cal_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        let opts = ActOptions { idempotency_key: "evt-rb".into(), ..Default::default() };
+        k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), opts.clone()).unwrap();
+        k.txn_abort("agent", txn).unwrap();
+        // The effect was compensated: replaying its receipt would
+        // claim a booking the world no longer holds.
+        let txn2 = k.txn_begin("agent", vec![]);
+        let err = k.act("agent", txn2, &cap, "cal.write", "calendar", write_args(), opts);
+        assert!(matches!(
+            err,
+            Err(KernelError::Txn(TxnError::IdempotencyRolledBack { .. }))
+        ));
+        // A fresh key makes the re-execution explicit and works.
+        let fresh = ActOptions { idempotency_key: "evt-rb-2".into(), ..Default::default() };
+        assert!(k.act("agent", txn2, &cap, "cal.write", "calendar", write_args(), fresh).is_ok());
     }
 
     #[test]
