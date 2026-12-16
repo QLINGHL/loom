@@ -300,6 +300,24 @@ impl TxnManager {
         }
     }
 
+    /// May `agent` terminate transaction `id` (commit / abort / undo)?
+    /// The terminal primitives are as sensitive as `act()` itself —
+    /// committing releases another agent's staged irreversible steps,
+    /// aborting compensates their in-flight work away, undoing rewrites
+    /// their committed history — so ownership is checked before any of
+    /// them dispatches or compensates anything (doc ch. 15).
+    pub fn check_owner(&self, id: u64, agent: &str) -> Result<(), TxnError> {
+        let txn = self.txns.get(&id).ok_or(TxnError::NotFound { id })?;
+        if txn.agent != agent {
+            return Err(TxnError::WrongAgent {
+                id,
+                owner: txn.agent.clone(),
+                agent: agent.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Consult a presented idempotency key before dispatching, staging
     /// or holding a step. The key only replays for the *same* step
     /// (fingerprint match, which includes the agent — a key is not a
@@ -574,6 +592,28 @@ impl TxnManager {
             }
         }
         Ok(std::mem::take(&mut txn.staged))
+    }
+
+    /// Put staged steps back after a commit attempt that did not dispatch
+    /// them (pre-dispatch validation refused the batch, or a tool failed
+    /// partway through): they return to the front of the staged queue in
+    /// their original order and the transaction stays in its cooling-off
+    /// state, so a retry releases exactly the steps that never reached
+    /// the world — never a silent drop, never a re-dispatch of the ones
+    /// already applied. The cooling deadline is untouched: a retry still
+    /// needs the window to have passed or a fresh user confirmation.
+    pub fn restore_staged(&mut self, id: u64, steps: Vec<StagedStep>) {
+        if steps.is_empty() {
+            return;
+        }
+        if let Some(txn) = self.txns.get_mut(&id) {
+            if matches!(txn.state, TxnState::Open | TxnState::PendingCoolingOff) {
+                let mut restored = steps;
+                restored.append(&mut txn.staged);
+                txn.staged = restored;
+                txn.state = TxnState::PendingCoolingOff;
+            }
+        }
     }
 
     /// Second half of commit: record the dispatched staged steps and seal

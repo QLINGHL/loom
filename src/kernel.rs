@@ -1183,6 +1183,11 @@ impl Kernel {
     }
 
     pub fn txn_commit(&mut self, agent: &str, txn: u64, user_confirmed: bool) -> Result<(), KernelError> {
+        // Ownership first (doc ch. 15): committing releases staged
+        // irreversible steps, so only the transaction's own agent may do
+        // it — a foreign commit would fire someone else's payment under
+        // their capability. Refused before anything is checked or spent.
+        self.txns.check_owner(txn, agent)?;
         // Safety gate (doc ch. 24 P0): the commit-time release of staged
         // steps is the one dispatch path besides `act()` — a latched
         // e-stop blocks it too, or staging first and committing later
@@ -1201,19 +1206,84 @@ impl Kernel {
         }
         let staged = self.txns.begin_commit(txn, self.clock.now_ms(), user_confirmed)?;
         if !staged.is_empty() {
-            let caps = self.staged_caps.remove(&txn).unwrap_or_default();
+            // Pre-validate the whole batch before dispatching any of it
+            // (doc ch. 15: a transaction that cannot run does not start,
+            // it does not fail halfway). Each staged step is matched to
+            // the capability it was staged under by full step identity —
+            // tool, resource, args and key — consuming each entry once:
+            // matching on the idempotency key alone would hand every
+            // empty-key step the first step's capability. The capability
+            // must still verify, the manifest must still be the approved
+            // one, the scope must still cover the step, and the key must
+            // still be the pending claim this step made at stage time.
+            // Any refusal restores the staged queue untouched, so the
+            // commit can be retried once the cause is fixed.
+            let mut caps = self.staged_caps.get(&txn).cloned().unwrap_or_default();
+            let mut plan: Vec<(StagedStep, Capability)> = Vec::with_capacity(staged.len());
+            let mut refused: Option<KernelError> = None;
             for step in &staged {
-                let cap = caps
-                    .iter()
-                    .find(|(s, _)| s.idempotency_key == step.idempotency_key)
-                    .map(|(_, c)| c.clone())
-                    .ok_or_else(|| KernelError::Tool(ToolError::Invocation("staged capability lost".into())))?;
-                // The capability must still be valid at dispatch time.
-                self.authority.verify(&cap)?;
-                let result = self.registry.invoke(&step.tool, &cap, &step.resource, &step.args)?;
+                let matched = caps.iter().position(|(s, _)| {
+                    s.tool == step.tool
+                        && s.resource == step.resource
+                        && s.args == step.args
+                        && s.idempotency_key == step.idempotency_key
+                });
+                let cap = match matched {
+                    Some(pos) => caps.remove(pos).1,
+                    None => {
+                        refused = Some(KernelError::Tool(ToolError::Invocation(
+                            "staged capability lost".into(),
+                        )));
+                        break;
+                    }
+                };
+                let check = (|| -> Result<(), KernelError> {
+                    self.authority.verify(&cap)?;
+                    let manifest = self.registry.authorized_manifest(&step.tool)?;
+                    let scope = cap.scope();
+                    if scope.tool != step.tool
+                        || !scope.resources.contains(&step.resource)
+                        || !manifest.effects.is_subset(&scope.effects)
+                    {
+                        return Err(KernelError::CapScopeMismatch { tool: step.tool.clone() });
+                    }
+                    let fingerprint =
+                        idempotency_fingerprint(agent, &step.tool, &step.resource, &step.args);
+                    match self.txns.check_idempotent(&step.idempotency_key, &fingerprint)? {
+                        IdemCheck::Pending(_) | IdemCheck::Fresh => Ok(()),
+                        IdemCheck::Replay(_) => Err(TxnError::IdempotencyConflict {
+                            key: step.idempotency_key.clone(),
+                        }
+                        .into()),
+                    }
+                })();
+                if let Err(e) = check {
+                    refused = Some(e);
+                    break;
+                }
+                plan.push((step.clone(), cap));
+            }
+            if let Some(e) = refused {
+                self.txns.restore_staged(txn, staged);
+                return Err(e);
+            }
+            // Dispatch. A tool failure partway through restores the steps
+            // that never reached the world (the failed one included) to
+            // the staged queue; steps already dispatched stay booked, so
+            // a retry releases only the remainder — the batch is never
+            // silently dropped and never dispatched twice.
+            for (i, (step, cap)) in plan.iter().enumerate() {
+                let result = match self.registry.invoke(&step.tool, cap, &step.resource, &step.args)
+                {
+                    Ok(result) => result,
+                    Err(e) => {
+                        self.txns.restore_staged(txn, staged[i..].to_vec());
+                        return Err(e.into());
+                    }
+                };
                 let manifest = self.registry.manifest(&step.tool).expect("registered");
                 let tier = manifest.compensability;
-                self.txns.record_step(
+                if let Err(e) = self.txns.record_step(
                     txn,
                     AppliedStep {
                         tool: step.tool.clone(),
@@ -1225,9 +1295,15 @@ impl Kernel {
                         idempotency_key: step.idempotency_key.clone(),
                         cap_id: cap.id(),
                     },
-                )?;
-                self.log(agent, LedgerKind::Act, Some(&step.tool), Some(&step.resource), Some(&cap), Some(txn), "cooling-off release".into());
+                ) {
+                    // Pre-validation made this practically unreachable; the
+                    // step did dispatch, so only the remainder is restored.
+                    self.txns.restore_staged(txn, staged[i + 1..].to_vec());
+                    return Err(e.into());
+                }
+                self.log(agent, LedgerKind::Act, Some(&step.tool), Some(&step.resource), Some(cap), Some(txn), "cooling-off release".into());
             }
+            self.staged_caps.remove(&txn);
         }
         self.txns.finish_commit(txn, vec![])?;
         self.log(agent, LedgerKind::TxnCommitted, None, None, None, Some(txn), "committed".into());
@@ -1235,6 +1311,9 @@ impl Kernel {
     }
 
     pub fn txn_abort(&mut self, agent: &str, txn: u64) -> Result<CompensationReport, KernelError> {
+        // Only the owner may abort: aborting compensates the applied
+        // steps away and drops the staged ones (doc ch. 15).
+        self.txns.check_owner(txn, agent)?;
         let applied = self.txns.abort(txn)?;
         self.staged_caps.remove(&txn);
         let mut reversed = applied;
@@ -1246,8 +1325,11 @@ impl Kernel {
 
     /// `undo(txn_id)` — a first-class primitive, not a feature (doc ch. 5,
     /// axiom III). Works on committed transactions; reports honestly which
-    /// steps could not be taken back.
+    /// steps could not be taken back. Only the transaction's own agent
+    /// may undo it: undo rewrites committed history, so a foreign undo
+    /// would take back effects that were never the caller's to take back.
     pub fn undo(&mut self, agent: &str, txn: u64) -> Result<CompensationReport, KernelError> {
+        self.txns.check_owner(txn, agent)?;
         let plan = self.txns.undo_plan(txn)?;
         let report = self.run_compensations(agent, txn, &plan);
         self.txns.mark_undone(txn)?;
@@ -1432,6 +1514,42 @@ mod tests {
             let amt = args.get("amount").and_then(|v| v.as_int()).unwrap_or(0);
             self.balance -= amt;
             Ok(Value::int(self.balance))
+        }
+    }
+
+    /// An irreversible payment tool that fails its first invocation
+    /// (a transient downstream error) and succeeds after that.
+    struct FlakyPayTool {
+        manifest: crate::tools::ToolManifest,
+        calls: u32,
+    }
+    impl FlakyPayTool {
+        fn new() -> Self {
+            FlakyPayTool {
+                manifest: crate::tools::ToolManifest::new(
+                    "flaky.pay",
+                    "Pay, flakily.",
+                    &[Effect::Transfer],
+                    Consistency::Strong,
+                    Compensability::Irreversible,
+                ),
+                calls: 0,
+            }
+        }
+    }
+    impl Tool for FlakyPayTool {
+        fn manifest(&self) -> &crate::tools::ToolManifest {
+            &self.manifest
+        }
+        fn manifest_mut(&mut self) -> &mut crate::tools::ToolManifest {
+            &mut self.manifest
+        }
+        fn invoke(&mut self, _args: &Value) -> Result<Value, ToolError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Err(ToolError::Invocation("downstream unavailable".into()));
+            }
+            Ok(Value::text("paid"))
         }
     }
 
@@ -2573,5 +2691,116 @@ mod tests {
         k.groups.get_mut("agent").unwrap().quotas.side_effect_budget = 100;
         k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions::default()).unwrap();
         assert_eq!(k.cap_uses(cap.id()), 1);
+    }
+
+    #[test]
+    fn foreign_agent_cannot_commit_abort_or_undo() {
+        let (mut k, clock) = setup();
+        trust_up(&mut k, "agent");
+        let cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let txn = k.txn_begin("agent", vec![]);
+        k.act("agent", txn, &cap, "bank.transfer", "acct", Value::map(vec![("amount", Value::int(200))]), ActOptions { idempotency_key: "pay-f1".into(), ..Default::default() })
+            .unwrap();
+        clock.advance(DEFAULT_COOLING_OFF_MS + 1);
+        // A foreign commit must not release the staged payment, and a
+        // foreign abort must not drop it either.
+        assert!(matches!(k.txn_commit("mallory", txn, true), Err(KernelError::Txn(TxnError::WrongAgent { .. }))));
+        assert!(matches!(k.txn_abort("mallory", txn), Err(KernelError::Txn(TxnError::WrongAgent { .. }))));
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff), "foreign terminal calls change nothing");
+        assert_eq!(k.ledger().iter().filter(|e| e.detail == "cooling-off release").count(), 0, "nothing dispatched");
+        // The owner commits; a foreign undo still cannot take it back.
+        k.txn_commit("agent", txn, false).unwrap();
+        assert!(matches!(k.undo("mallory", txn), Err(KernelError::Txn(TxnError::WrongAgent { .. }))));
+        assert_eq!(k.txn_state(txn), Some(TxnState::Committed));
+        // Missing transactions report NotFound, not WrongAgent.
+        assert!(matches!(k.txn_commit("agent", 9_999, true), Err(KernelError::Txn(TxnError::NotFound { .. }))));
+        assert!(matches!(k.undo("agent", 9_999), Err(KernelError::Txn(TxnError::NotFound { .. }))));
+    }
+
+    #[test]
+    fn commit_prevalidates_whole_batch_before_dispatching_any() {
+        let (mut k, clock) = setup();
+        trust_up(&mut k, "agent");
+        let long_cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let short_cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 5_000)
+            .unwrap();
+        let txn = k.txn_begin("agent", vec![]);
+        k.act("agent", txn, &long_cap, "bank.transfer", "acct", Value::map(vec![("amount", Value::int(100))]), ActOptions { idempotency_key: "pay-p1".into(), ..Default::default() })
+            .unwrap();
+        k.act("agent", txn, &short_cap, "bank.transfer", "acct", Value::map(vec![("amount", Value::int(50))]), ActOptions { idempotency_key: "pay-p2".into(), ..Default::default() })
+            .unwrap();
+        // Cooling-off passes, but the second step's capability has expired.
+        clock.advance(DEFAULT_COOLING_OFF_MS + 1);
+        assert!(k.txn_commit("agent", txn, false).is_err());
+        assert_eq!(
+            k.ledger().iter().filter(|e| e.detail == "cooling-off release").count(),
+            0,
+            "the first step must not dispatch when the batch cannot run whole"
+        );
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff), "staged batch retained, not dropped");
+        // Retrying does not seal the transaction over the lost steps.
+        assert!(k.txn_commit("agent", txn, false).is_err());
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff));
+        // The owner can still cancel the whole thing for free.
+        k.txn_abort("agent", txn).unwrap();
+        assert_eq!(k.txn_state(txn), Some(TxnState::Aborted));
+    }
+
+    #[test]
+    fn commit_tool_failure_restores_remainder_for_retry() {
+        let (mut k, _c) = setup();
+        k.register_tool(Box::new(FlakyPayTool::new()));
+        k.approve_tool("flaky.pay").unwrap();
+        trust_up(&mut k, "agent");
+        let bank_cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let flaky_cap = k
+            .cap_request("agent", Scope::new("flaky.pay", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let txn = k.txn_begin("agent", vec![]);
+        let bank_args = Value::map(vec![("amount", Value::int(100))]);
+        k.act("agent", txn, &bank_cap, "bank.transfer", "acct", bank_args.clone(), ActOptions { idempotency_key: "pay-m1".into(), ..Default::default() })
+            .unwrap();
+        k.act("agent", txn, &flaky_cap, "flaky.pay", "acct", Value::map(vec![("amount", Value::int(50))]), ActOptions { idempotency_key: "pay-m2".into(), ..Default::default() })
+            .unwrap();
+        // First commit: the bank step dispatches, the flaky step fails.
+        assert!(k.txn_commit("agent", txn, true).is_err());
+        assert_eq!(k.txn_state(txn), Some(TxnState::PendingCoolingOff), "remainder restored, txn not sealed");
+        assert_eq!(k.ledger().iter().filter(|e| e.detail == "cooling-off release").count(), 1);
+        // Retry releases only the remainder: the bank step is not paid twice
+        // (its recorded receipt still shows the balance after one payment).
+        k.txn_commit("agent", txn, true).unwrap();
+        assert_eq!(k.txn_state(txn), Some(TxnState::Committed));
+        assert_eq!(k.ledger().iter().filter(|e| e.detail == "cooling-off release").count(), 2);
+        let receipt = k
+            .act("agent", txn, &bank_cap, "bank.transfer", "acct", bank_args, ActOptions { idempotency_key: "pay-m1".into(), ..Default::default() })
+            .unwrap();
+        assert_eq!(receipt, Value::int(900), "exactly one 100 payment left the account");
+    }
+
+    #[test]
+    fn empty_key_staged_steps_each_use_their_own_capability() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let bank_cap = k
+            .cap_request("agent", Scope::new("bank.transfer", &["acct"], &[Effect::Transfer]), 600_000)
+            .unwrap();
+        let drive = drive_cap(&mut k, "agent");
+        let txn = k.txn_begin("agent", vec![]);
+        // Both steps carry the empty idempotency key: matching staged
+        // capabilities by key alone would hand the drive step the bank cap.
+        k.act("agent", txn, &bank_cap, "bank.transfer", "acct", Value::map(vec![("amount", Value::int(100))]), ActOptions::default())
+            .unwrap();
+        k.act("agent", txn, &drive, "chassis.drive", "chassis", drive_args(), ActOptions::default())
+            .unwrap();
+        k.txn_commit("agent", txn, true).unwrap();
+        assert_eq!(k.txn_state(txn), Some(TxnState::Committed));
+        assert_eq!(k.ledger().iter().filter(|e| e.detail == "cooling-off release").count(), 2, "both steps dispatched under their own caps");
     }
 }
