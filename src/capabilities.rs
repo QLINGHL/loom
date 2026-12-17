@@ -108,21 +108,33 @@ pub struct CapClaims {
 
 impl CapClaims {
     /// Deterministic encoding that the signature covers. Any change to any
-    /// field changes this string and thus breaks the signature.
+    /// field changes this string and thus breaks the signature. Every
+    /// string field is length-prefixed and every set carries its count:
+    /// with plain separator joins, one resource named "a,b" encoded
+    /// identically to the two resources "a" and "b" (and an empty set
+    /// identically to one empty resource), so a holder could widen its
+    /// own scope by editing the readable claims while the signature
+    /// still verified — "unforgeable" (doc ch. 13) requires the encoding
+    /// itself to be injective, not just the MAC.
     fn canonical(&self) -> String {
-        let resources: Vec<&str> = self.scope.resources.iter().map(|s| s.as_str()).collect();
-        let effects: Vec<&str> = self.scope.effects.iter().map(|e| e.name()).collect();
+        fn field(s: &str) -> String {
+            format!("{}:{}", s.len(), s)
+        }
+        let resources: Vec<String> = self.scope.resources.iter().map(|s| field(s)).collect();
+        let effects: Vec<String> = self.scope.effects.iter().map(|e| field(e.name())).collect();
         format!(
-            "cap:v1|id={}|holder={}|tool={}|resources={}|effects={}|issued={}|expires={}|max_uses={}|parent={}|gen={}",
+            "cap:v2|id={}|holder={}|tool={}|resources={}:[{}]|effects={}:[{}]|issued={}|expires={}|max_uses={}|parent={}|gen={}",
             self.id,
-            self.holder,
-            self.scope.tool,
+            field(&self.holder),
+            field(&self.scope.tool),
+            resources.len(),
             resources.join(","),
+            effects.len(),
             effects.join(","),
             self.issued_ms,
             self.expires_ms,
             self.max_uses,
-            self.parent.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
+            self.parent.map(|p| format!("some:{p}")).unwrap_or_else(|| "none".to_string()),
             self.generation
         )
     }
@@ -502,6 +514,33 @@ mod tests {
         let mut cap = auth.issue("agent-1", file_scope(), 600_000);
         // Attacker tries to widen the resource set in the token itself.
         cap.claims.scope.resources.insert("/etc/passwd".to_string());
+        assert_eq!(auth.verify(&cap), Err(CapError::BadSignature));
+    }
+
+    #[test]
+    fn scope_widening_by_separator_splitting_breaks_signature() {
+        let c = clock();
+        let mut auth = authority(&c);
+        // One resource whose name contains the old join separator.
+        let mut cap = auth.issue(
+            "agent-1",
+            Scope::new("file.read", &["/docs/a.txt,/etc/passwd"], &[Effect::Read]),
+            600_000,
+        );
+        assert!(auth.verify(&cap).is_ok());
+        // Splitting it into two resources must not keep the signature:
+        // that is exactly the widening the injective encoding prevents.
+        cap.claims.scope.resources =
+            ["/docs/a.txt".to_string(), "/etc/passwd".to_string()].into_iter().collect();
+        assert_eq!(auth.verify(&cap), Err(CapError::BadSignature));
+        // Empty resource set vs one empty-named resource likewise.
+        let mut cap = auth.issue("agent-1", Scope::new("file.read", &[], &[Effect::Read]), 600_000);
+        cap.claims.scope.resources.insert(String::new());
+        assert_eq!(auth.verify(&cap), Err(CapError::BadSignature));
+        // Holder/tool boundary cannot be shifted either.
+        let mut cap = auth.issue("agent|tool=file.write", file_scope(), 600_000);
+        cap.claims.holder = "agent".to_string();
+        cap.claims.scope.tool = "file.write|tool=file.read".to_string();
         assert_eq!(auth.verify(&cap), Err(CapError::BadSignature));
     }
 

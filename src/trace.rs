@@ -79,9 +79,10 @@ impl ModelParams {
     }
 
     /// Canonical rendering used in the entry hash: the same model + params
-    /// must always hash the same way.
+    /// must always hash the same way. The version is length-prefixed so
+    /// separator text inside it cannot shift the field boundary.
     fn canonical(&self) -> String {
-        format!("{}|{:.3}|{:.3}", self.version, self.temperature, self.top_p)
+        format!("{}:{}|{:.3}|{:.3}", self.version.len(), self.version, self.temperature, self.top_p)
     }
 }
 
@@ -120,22 +121,37 @@ pub struct DecisionPoint {
 
 impl DecisionPoint {
     /// Canonical bytes of everything that defines this point, for hashing.
+    /// String fields are length-prefixed, `None` is distinguished from an
+    /// empty string, and the capability list carries its count: with
+    /// plain separator joins, moving text across a field boundary (or
+    /// splitting one capability id "a,b" into two) kept the entry hash
+    /// valid while changing what the record says.
     fn canonical(&self) -> String {
-        let caps = self.capabilities.join(",");
+        fn field(s: &str) -> String {
+            format!("{}:{}", s.len(), s)
+        }
+        fn opt_field(o: &Option<String>) -> String {
+            match o {
+                Some(s) => format!("some:{}", field(s)),
+                None => "none".to_string(),
+            }
+        }
+        let caps: Vec<String> = self.capabilities.iter().map(|c| field(c)).collect();
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "loom-trace-v2|seq={}|at={}|agent={}|kind={}|step={}|summary={}|input={}|model={}|output={}|tool={}|tool_result={}|caps={}:[{}]",
             self.seq,
             self.at_ms,
-            self.agent,
+            field(&self.agent),
             self.kind.label(),
             self.step,
-            self.summary,
-            self.input_digest,
-            self.model.canonical(),
-            self.output_digest,
-            self.tool.clone().unwrap_or_default(),
-            self.tool_result_digest.clone().unwrap_or_default(),
-            caps,
+            field(&self.summary),
+            field(&self.input_digest),
+            field(&self.model.canonical()),
+            field(&self.output_digest),
+            opt_field(&self.tool),
+            opt_field(&self.tool_result_digest),
+            caps.len(),
+            caps.join(","),
         )
     }
 
@@ -457,6 +473,28 @@ mod tests {
         record_trip(&mut trace, "m1");
         assert!(trace.verify_chain());
         assert_eq!(trace.len(), 4);
+    }
+
+    #[test]
+    fn chain_detects_field_boundary_and_list_split_edits() {
+        // Splitting one capability id "a,b" into two ids, or moving text
+        // across the agent/summary boundary, must break the entry hash.
+        let mut trace = DecisionTrace::new();
+        trace.record(
+            1000, "agent", DecisionKind::Plan, 0, "s", "in", model("m1"), "out", None, None,
+            vec!["cap:a,cap:b".into()],
+        );
+        assert!(trace.verify_chain());
+        trace.points[0].capabilities = vec!["cap:a".into(), "cap:b".into()];
+        assert!(!trace.verify_chain());
+
+        let mut trace = DecisionTrace::new();
+        trace.record(
+            1000, "agent", DecisionKind::Plan, 0, "s", "in", model("m1"), "out", None, None,
+            vec![],
+        );
+        trace.points[0].tool = Some(String::new()); // None -> Some("") is a change
+        assert!(!trace.verify_chain());
     }
 
     #[test]

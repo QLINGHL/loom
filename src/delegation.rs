@@ -63,7 +63,17 @@ pub struct DeviceAttestation {
 
 impl DeviceAttestation {
     fn canonical(device_id: &str, measurement: &str, issued_ms: u64, expires_ms: u64) -> String {
-        format!("attest:v1|device={device_id}|measurement={measurement}|issued={issued_ms}|expires={expires_ms}")
+        // Length-prefixed fields: with plain separators, moving text
+        // across the device/measurement boundary ("a|measurement=b" as
+        // the device id) encoded identically to a different attestation
+        // and kept the signature valid.
+        format!(
+            "attest:v2|device={}:{}|measurement={}:{}|issued={issued_ms}|expires={expires_ms}",
+            device_id.len(),
+            device_id,
+            measurement.len(),
+            measurement
+        )
     }
 }
 
@@ -564,6 +574,22 @@ mod tests {
                 )
             .unwrap_err();
         assert!(matches!(err, DelegationError::Attestation(AttestationError::BadSignature)));
+    }
+
+    #[test]
+    fn attestation_field_boundary_shift_breaks_signature() {
+        let fx = Fixture::new();
+        // Issued for a device id that contains the old field separator.
+        let mut att = fx.issuer.issue("glasses-1|measurement=evil-os", "x", 600_000);
+        // Shifting text across the device/measurement boundary must not
+        // keep the signature valid for the real device.
+        att.device_id = "glasses-1".to_string();
+        att.measurement = "evil-os|measurement=x".to_string();
+        let verifier = AttestationVerifier::new(b"attest-secret".to_vec(), fx.clock.clone());
+        assert_eq!(
+            verifier.verify(&att, "glasses-1", None),
+            Err(AttestationError::BadSignature)
+        );
     }
 
     #[test]

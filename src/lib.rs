@@ -206,14 +206,30 @@ impl Value {
             Value::Bool(b) => format!("bool:{b}"),
             Value::Int(i) => format!("int:{i}"),
             Value::Text(s) => format!("text:{}:{}", s.len(), s),
+            // Lists/maps carry an element count and length-prefix every
+            // item/key/value: without that, a crafted key such as
+            // "a=int:1,b" encodes identically to the two-entry map
+            // {"a": 1, "b": 2}, and fingerprints over args (idempotency,
+            // doc ch. 15) would treat different steps as the same step.
             Value::List(items) => {
-                let inner: Vec<String> = items.iter().map(|v| v.canonical()).collect();
-                format!("list:[{}]", inner.join(","))
+                let inner: Vec<String> = items
+                    .iter()
+                    .map(|v| {
+                        let c = v.canonical();
+                        format!("{}:{}", c.len(), c)
+                    })
+                    .collect();
+                format!("list:{}:[{}]", items.len(), inner.join(","))
             }
             Value::Map(m) => {
-                let inner: Vec<String> =
-                    m.iter().map(|(k, v)| format!("{k}={}", v.canonical())).collect();
-                format!("map:{{{}}}", inner.join(","))
+                let inner: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| {
+                        let c = v.canonical();
+                        format!("{}:{}={}:{}", k.len(), k, c.len(), c)
+                    })
+                    .collect();
+                format!("map:{}:{{{}}}", m.len(), inner.join(","))
             }
         }
     }
@@ -271,6 +287,29 @@ mod tests {
     fn canonical_encoding_distinguishes_types() {
         assert_ne!(Value::int(1).canonical(), Value::text("1").canonical());
         assert_ne!(Value::Bool(true).canonical(), Value::int(1).canonical());
+    }
+
+    #[test]
+    fn canonical_encoding_has_no_field_boundary_collisions() {
+        // A single crafted key must not encode like two real entries:
+        // idempotency fingerprints hash this encoding (doc ch. 15), so a
+        // collision would replay one step's result for a different step.
+        let crafted = Value::map(vec![("a=int:1,b", Value::int(2))]);
+        let genuine = Value::map(vec![("a", Value::int(1)), ("b", Value::int(2))]);
+        assert_ne!(crafted.canonical(), genuine.canonical());
+        // Same for list arity: one text item vs two, separators inside.
+        let one = Value::List(vec![Value::text("x,text:1:y")]);
+        let two = Value::List(vec![Value::text("x"), Value::text("y")]);
+        assert_ne!(one.canonical(), two.canonical());
+        // Empty containers vs containers holding an empty text.
+        assert_ne!(
+            Value::List(vec![]).canonical(),
+            Value::List(vec![Value::text("")]).canonical()
+        );
+        assert_ne!(
+            Value::map(vec![]).canonical(),
+            Value::map(vec![("", Value::Null)]).canonical()
+        );
     }
 
     #[test]

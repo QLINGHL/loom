@@ -108,6 +108,41 @@ pub struct LedgerEntry {
     pub hash: String,
 }
 
+impl LedgerEntry {
+    /// Hash over every field of the entry (including `txn`, which the
+    /// old encoding omitted — re-attributing an entry to another
+    /// transaction was undetectable), with string fields length-prefixed
+    /// and `None` distinguished from any present value (the old "-"
+    /// placeholder collided with a literal "-" tool/resource).
+    fn compute_hash(&self) -> String {
+        fn field(s: &str) -> String {
+            format!("{}:{}", s.len(), s)
+        }
+        fn opt_field(o: &Option<String>) -> String {
+            match o {
+                Some(s) => format!("some:{}", field(s)),
+                None => "none".to_string(),
+            }
+        }
+        sha256_hex(
+            format!(
+                "loom-ledger-v2|seq={}|ts={}|actor={}|kind={:?}|tool={}|resource={}|cap={}|txn={}|detail={}|prev={}",
+                self.seq,
+                self.ts_ms,
+                field(&self.actor),
+                self.kind,
+                opt_field(&self.tool),
+                opt_field(&self.resource),
+                opt_field(&self.cap_fingerprint),
+                self.txn.map(|t| format!("some:{t}")).unwrap_or_else(|| "none".to_string()),
+                field(&self.detail),
+                field(&self.prev_hash),
+            )
+            .as_bytes(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Active,
@@ -429,16 +464,7 @@ impl Kernel {
         let ts_ms = self.clock.now_ms();
         let prev_hash = self.ledger.last().map(|e| e.hash.clone()).unwrap_or_else(|| "genesis".to_string());
         let cap_fp = cap.map(|c| c.fingerprint());
-        let hash = sha256_hex(
-            format!(
-                "{seq}|{ts_ms}|{actor}|{kind:?}|{}|{}|{}|{detail}|{prev_hash}",
-                tool.unwrap_or("-"),
-                resource.unwrap_or("-"),
-                cap_fp.as_deref().unwrap_or("-")
-            )
-            .as_bytes(),
-        );
-        self.ledger.push(LedgerEntry {
+        let mut entry = LedgerEntry {
             seq,
             ts_ms,
             actor: actor.to_string(),
@@ -449,8 +475,10 @@ impl Kernel {
             txn,
             detail,
             prev_hash,
-            hash,
-        });
+            hash: String::new(),
+        };
+        entry.hash = entry.compute_hash();
+        self.ledger.push(entry);
     }
 
     pub fn ledger(&self) -> &[LedgerEntry] {
@@ -462,11 +490,15 @@ impl Kernel {
         self.ledger.iter().filter(|e| e.txn == Some(txn)).cloned().collect()
     }
 
-    /// Verify the hash chain is intact (tamper evidence).
+    /// Verify the hash chain is intact (tamper evidence): sequence
+    /// numbers are contiguous from 1, each entry links to its
+    /// predecessor, and each entry's hash recomputes from its fields.
+    /// Checking only the prev-links (the old behavior) let an editor
+    /// rewrite actor/detail/txn in place and still verify.
     pub fn verify_ledger_chain(&self) -> bool {
         let mut prev = "genesis".to_string();
-        for e in &self.ledger {
-            if e.prev_hash != prev {
+        for (i, e) in self.ledger.iter().enumerate() {
+            if e.seq != i as u64 + 1 || e.prev_hash != prev || e.hash != e.compute_hash() {
                 return false;
             }
             prev = e.hash.clone();
@@ -2228,6 +2260,26 @@ mod tests {
         // prev_hash no longer matches, so verification must fail.
         k.ledger[0].hash = "forged".to_string();
         assert!(!k.verify_ledger_chain());
+    }
+
+    #[test]
+    fn ledger_chain_detects_in_place_field_edits() {
+        // Editing fields without touching any hash must also fail:
+        // verification recomputes each entry's hash from its fields.
+        for edit in ["detail", "actor", "txn", "tool"] {
+            let (mut k, _c) = setup();
+            k.intent_submit("agent", "g", vec![], Quotas::generous());
+            assert!(k.verify_ledger_chain());
+            match edit {
+                "detail" => k.ledger[0].detail = "goal: something else".to_string(),
+                "actor" => k.ledger[0].actor = "mallory".to_string(),
+                // Re-attributing the entry to another transaction.
+                "txn" => k.ledger[0].txn = Some(99),
+                // None vs a literal "-" must not collide.
+                _ => k.ledger[0].tool = Some("-".to_string()),
+            }
+            assert!(!k.verify_ledger_chain(), "edit to {edit} went undetected");
+        }
     }
 
     // -- Safety: e-stop wired into act() (doc ch. 24 P0) ---------------------
