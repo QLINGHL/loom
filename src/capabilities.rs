@@ -8,7 +8,12 @@
 //!   it, but mutating any claim invalidates the signature.
 //! * **Attenuation only narrows** — deriving a child token requires the new
 //!   scope to be a subset of the parent's, and its expiry cannot exceed the
-//!   parent's. There is no API that widens a scope.
+//!   parent's. There is no API that widens a scope. Narrowing applies to
+//!   every dimension of the grant, not just scope: a derived token's
+//!   *lifetime* is bounded by its ancestors' expiry (renewal cannot push a
+//!   delegate past the bound it was delegated under), and its *use budget*
+//!   is shared with the whole delegation tree (deriving children never
+//!   multiplies the number of times the grant can be exercised).
 //! * **Short leases** — every token carries an expiry checked against the
 //!   injected clock on each verification.
 //! * **Revocation is total** — revoking a token revokes its whole delegation
@@ -170,8 +175,10 @@ impl Capability {
 /// the same linear capability twice is impossible *by construction* — the
 /// borrow checker rejects the second use at compile time. This is the
 /// affine-type reading of doc ch. 7's linear arrow, in the type system
-/// rather than in a runtime counter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// rather than in a runtime counter. Deliberately not `Clone`: a cloneable
+/// linear capability could be spent once per clone, which is exactly the
+/// double-spend the type exists to prevent.
+#[derive(Debug, PartialEq, Eq)]
 pub struct LinearCapability {
     cap: Capability,
 }
@@ -261,7 +268,23 @@ pub struct CapabilityAuthority {
     revoked: HashSet<u64>,
     superseded: HashSet<u64>,
     children: HashMap<u64, Vec<u64>>,
+    /// Consumed uses, keyed by use-pool root id (see `pools`).
     uses: HashMap<u64, u32>,
+    /// Token id → use-pool root id. A root grant opens a pool; every
+    /// token derived from it by attenuation or renewal draws from the
+    /// same pool, so the tree as a whole can be exercised at most
+    /// `max_uses` times. Without this, attenuation copied the parent's
+    /// full `max_uses` to each child with an independent counter, and a
+    /// single-use grant could be amplified into arbitrarily many uses
+    /// by deriving enough children.
+    pools: HashMap<u64, u64>,
+    /// Token id → ancestor expiry ceiling (ms). Root grants are
+    /// unbounded (`u64::MAX`): they may renew past their own expiry,
+    /// with risk re-evaluation. A token derived by attenuation is
+    /// bounded by `min(parent ceiling, parent expiry)` — the lifetime
+    /// it was delegated under — and renewal inherits the ceiling, so a
+    /// delegate can never renew its way past its delegator's bound.
+    ceilings: HashMap<u64, u64>,
     denies: Vec<DenyRule>,
 }
 
@@ -276,6 +299,8 @@ impl CapabilityAuthority {
             superseded: HashSet::new(),
             children: HashMap::new(),
             uses: HashMap::new(),
+            pools: HashMap::new(),
+            ceilings: HashMap::new(),
             denies: Vec::new(),
         }
     }
@@ -310,12 +335,22 @@ impl CapabilityAuthority {
         };
         self.next_id += 1;
         self.issued.insert(claims.id);
+        // A root grant opens its own use pool and has no ancestor
+        // ceiling: renewal may extend it, with risk re-evaluation.
+        self.pools.insert(claims.id, claims.id);
+        self.ceilings.insert(claims.id, u64::MAX);
         let sig = self.sign(&claims);
         Capability { claims, sig }
     }
 
+    /// The use pool a token draws from (its root grant's id).
+    fn pool_of(&self, id: u64) -> u64 {
+        self.pools.get(&id).copied().unwrap_or(id)
+    }
+
     /// Verify a token end-to-end: issued here, signature intact, not
-    /// expired, not revoked, not denied, uses remaining.
+    /// expired (neither its own lease nor its ancestor ceiling), not
+    /// revoked, not denied, uses remaining in its pool.
     pub fn verify(&self, cap: &Capability) -> Result<(), CapError> {
         if !self.issued.contains(&cap.claims.id) {
             return Err(CapError::Unknown { id: cap.claims.id });
@@ -328,6 +363,13 @@ impl CapabilityAuthority {
         if now >= cap.claims.expires_ms {
             return Err(CapError::Expired { expires_ms: cap.claims.expires_ms, now_ms: now });
         }
+        // The ancestor ceiling binds even if the token's own lease were
+        // somehow longer: a delegate's authority ends where the bound
+        // it was delegated under ends.
+        let ceiling = self.ceilings.get(&cap.claims.id).copied().unwrap_or(u64::MAX);
+        if now >= ceiling {
+            return Err(CapError::Expired { expires_ms: ceiling, now_ms: now });
+        }
         if self.revoked.contains(&cap.claims.id) {
             return Err(CapError::Revoked { id: cap.claims.id });
         }
@@ -337,23 +379,32 @@ impl CapabilityAuthority {
         if self.denies.iter().any(|d| cap.claims.scope.intersects_deny(d)) {
             return Err(CapError::Denied);
         }
-        let used = self.uses.get(&cap.claims.id).copied().unwrap_or(0);
+        // Uses are counted against the whole delegation tree's pool,
+        // not per token: parent and children together may be exercised
+        // at most `max_uses` times (every token in a tree carries the
+        // root grant's `max_uses`).
+        let used = self.uses.get(&self.pool_of(cap.claims.id)).copied().unwrap_or(0);
         if used >= cap.claims.max_uses {
             return Err(CapError::UsesExhausted { id: cap.claims.id });
         }
         Ok(())
     }
 
-    /// Verify and record one use of the token.
+    /// Verify and record one use of the token, charged to its pool.
     pub fn verify_and_consume(&mut self, cap: &Capability) -> Result<CapClaims, CapError> {
         self.verify(cap)?;
-        *self.uses.entry(cap.claims.id).or_insert(0) += 1;
+        let pool = self.pool_of(cap.claims.id);
+        *self.uses.entry(pool).or_insert(0) += 1;
         Ok(cap.claims.clone())
     }
 
     /// Derive a strictly narrower token from `parent` (delegation is
     /// attenuation under a new holder). Refuses — by construction of the
-    /// API — any widening of tool, resources, effects or lifetime.
+    /// API — any widening of tool, resources, effects or lifetime. The
+    /// child also inherits the parent's use pool (deriving children
+    /// never multiplies the grant's use budget) and an expiry ceiling
+    /// of `min(parent ceiling, parent expiry)` that bounds every later
+    /// renewal of the child.
     pub fn attenuate(
         &mut self,
         parent: &Capability,
@@ -383,6 +434,10 @@ impl CapabilityAuthority {
         self.next_id += 1;
         self.issued.insert(claims.id);
         self.children.entry(parent.claims.id).or_default().push(claims.id);
+        let pool = self.pool_of(parent.claims.id);
+        self.pools.insert(claims.id, pool);
+        let parent_ceiling = self.ceilings.get(&parent.claims.id).copied().unwrap_or(u64::MAX);
+        self.ceilings.insert(claims.id, parent_ceiling.min(parent.claims.expires_ms));
         let sig = self.sign(&claims);
         Ok(Capability { claims, sig })
     }
@@ -395,9 +450,15 @@ impl CapabilityAuthority {
     ///   denied or use-exhausted tokens cannot renew (an expired lease
     ///   must be re-requested from scratch, or the lease means nothing);
     /// * the new lease may not exceed the original lease window;
+    /// * the new expiry may not pass the token's ancestor ceiling: a
+    ///   root grant may renew past its own expiry, but a delegate may
+    ///   never renew past the bound it was delegated under — otherwise
+    ///   attenuation's lifetime clamp could be undone one renewal at a
+    ///   time, and delegated authority would never expire;
     /// * holder, scope and `max_uses` carry over unchanged, and uses
-    ///   already consumed carry over too — renewal cannot widen the
-    ///   grant or reset its use budget;
+    ///   already consumed carry over too (the renewed token draws from
+    ///   the same use pool) — renewal cannot widen the grant or reset
+    ///   its use budget;
     /// * High/Critical-risk scopes (per [`derive_risk`]) require a
     ///   fresh user confirmation in `ctx`;
     /// * the old token is superseded the moment the new one is issued,
@@ -422,6 +483,10 @@ impl CapabilityAuthority {
             return Err(CapError::RenewalNeedsConfirmation { risk });
         }
         let now = self.clock.now_ms();
+        let ceiling = self.ceilings.get(&cap.claims.id).copied().unwrap_or(u64::MAX);
+        if now.saturating_add(ttl_ms) > ceiling {
+            return Err(CapError::ExpiryExceedsParent);
+        }
         let claims = CapClaims {
             id: self.next_id,
             holder: cap.claims.holder.clone(),
@@ -435,9 +500,12 @@ impl CapabilityAuthority {
         self.next_id += 1;
         self.issued.insert(claims.id);
         self.children.entry(cap.claims.id).or_default().push(claims.id);
-        if let Some(used) = self.uses.remove(&cap.claims.id) {
-            self.uses.insert(claims.id, used);
-        }
+        // Same pool, same ceiling: consumed uses carry over by
+        // construction, and the renewal chain stays under the bound
+        // the original token was delegated under.
+        let pool = self.pool_of(cap.claims.id);
+        self.pools.insert(claims.id, pool);
+        self.ceilings.insert(claims.id, ceiling);
         self.superseded.insert(cap.claims.id);
         let sig = self.sign(&claims);
         Ok(Capability { claims, sig })
@@ -475,8 +543,10 @@ impl CapabilityAuthority {
         self.denies.iter().any(|d| scope.intersects_deny(d))
     }
 
+    /// Uses consumed so far from the pool `id` draws from — i.e. by the
+    /// token and every other token in its delegation tree combined.
     pub fn uses_of(&self, id: u64) -> u32 {
-        self.uses.get(&id).copied().unwrap_or(0)
+        self.uses.get(&self.pool_of(id)).copied().unwrap_or(0)
     }
 }
 
@@ -783,6 +853,123 @@ mod tests {
         // too — renewal is not an escape from revocation.
         auth.revoke(cap.id());
         assert_eq!(auth.verify(&renewed), Err(CapError::Revoked { id: renewed.id() }));
+    }
+
+    #[test]
+    fn delegate_renewal_cannot_pass_delegator_expiry() {
+        let c = clock();
+        let mut auth = authority(&c);
+        // Parent grant lives 60s; the delegate is derived for the full
+        // 60s. Renewing the delegate must not push it past the bound
+        // it was delegated under — otherwise delegated authority could
+        // be renewed forever, long after the delegator's grant ended.
+        let parent = auth.issue("agent-1", file_scope(), 60_000);
+        let child = auth
+            .attenuate(&parent, "agent-2", Scope::new("file.read", &["/docs"], &[Effect::Read]), 60_000)
+            .unwrap();
+        c.advance(50_000);
+        assert_eq!(
+            auth.renew(&child, 60_000, &RenewalContext::default()),
+            Err(CapError::ExpiryExceedsParent)
+        );
+        // The refused renewal leaves the child live until its own expiry.
+        assert!(auth.verify(&child).is_ok());
+        // Renewing exactly up to the ceiling is allowed...
+        let renewed = auth.renew(&child, 10_000, &RenewalContext::default()).unwrap();
+        assert_eq!(renewed.claims.expires_ms, parent.claims.expires_ms);
+        // ...but no further: the chain stays under the ceiling.
+        c.advance(5_000);
+        assert_eq!(
+            auth.renew(&renewed, 10_000, &RenewalContext::default()),
+            Err(CapError::ExpiryExceedsParent)
+        );
+        c.advance(5_000); // now == parent expiry == ceiling
+        assert!(matches!(auth.verify(&renewed), Err(CapError::Expired { .. })));
+    }
+
+    #[test]
+    fn delegate_renewal_within_delegator_bound_is_allowed() {
+        let c = clock();
+        let mut auth = authority(&c);
+        // The ceiling is the delegator's expiry, not the delegate's own
+        // short lease: a delegate derived for 60s from a 600s grant may
+        // renew within the 600s bound (risk is still re-evaluated).
+        let parent = auth.issue("agent-1", file_scope(), 600_000);
+        let child = auth
+            .attenuate(&parent, "agent-2", Scope::new("file.read", &["/docs"], &[Effect::Read]), 60_000)
+            .unwrap();
+        // A grandchild derived from the short-lived child is bounded by
+        // the child's expiry at derivation time, the nearest ancestor
+        // bound — not by the root's longer one.
+        let grandchild = auth
+            .attenuate(&child, "agent-3", Scope::new("file.read", &["/docs"], &[Effect::Read]), 60_000)
+            .unwrap();
+        c.advance(50_000);
+        let renewed = auth.renew(&child, 60_000, &RenewalContext::default()).unwrap();
+        assert!(renewed.claims.expires_ms > child.claims.expires_ms);
+        assert!(renewed.claims.expires_ms <= parent.claims.expires_ms);
+        assert!(auth.verify(&renewed).is_ok());
+        assert_eq!(
+            auth.renew(&grandchild, 60_000, &RenewalContext::default()),
+            Err(CapError::ExpiryExceedsParent)
+        );
+    }
+
+    #[test]
+    fn attenuation_shares_the_use_budget() {
+        let c = clock();
+        let mut auth = authority(&c);
+        // A single-use grant derived into many children is still
+        // single-use in total: attenuation narrows, it never multiplies.
+        let parent = auth.issue_with_uses("agent-1", file_scope(), 600_000, 1);
+        let kids: Vec<Capability> = (0..3)
+            .map(|i| {
+                auth.attenuate(
+                    &parent,
+                    &format!("agent-{i}"),
+                    Scope::new("file.read", &["/docs"], &[Effect::Read]),
+                    60_000,
+                )
+                .unwrap()
+            })
+            .collect();
+        auth.verify_and_consume(&kids[0]).unwrap();
+        for kid in &kids[1..] {
+            assert_eq!(
+                auth.verify_and_consume(kid),
+                Err(CapError::UsesExhausted { id: kid.id() })
+            );
+        }
+        // The parent itself is spent too — the one use is gone.
+        assert_eq!(
+            auth.verify(&parent),
+            Err(CapError::UsesExhausted { id: parent.id() })
+        );
+        assert_eq!(auth.uses_of(parent.id()), 1);
+        assert_eq!(auth.uses_of(kids[1].id()), 1);
+    }
+
+    #[test]
+    fn parent_and_child_draw_from_one_pool() {
+        let c = clock();
+        let mut auth = authority(&c);
+        let parent = auth.issue_with_uses("agent-1", file_scope(), 600_000, 2);
+        let child = auth
+            .attenuate(&parent, "agent-2", Scope::new("file.read", &["/docs"], &[Effect::Read]), 60_000)
+            .unwrap();
+        auth.verify_and_consume(&parent).unwrap();
+        auth.verify_and_consume(&child).unwrap();
+        // Two uses total across the tree; both tokens are now spent.
+        assert!(matches!(auth.verify(&parent), Err(CapError::UsesExhausted { .. })));
+        assert!(matches!(auth.verify(&child), Err(CapError::UsesExhausted { .. })));
+        // Renewal does not refill the pool, and a separate root grant
+        // has its own budget, unaffected by this tree's exhaustion.
+        assert!(matches!(
+            auth.renew(&parent, 600_000, &RenewalContext::default()),
+            Err(CapError::UsesExhausted { .. })
+        ));
+        let other = auth.issue_with_uses("agent-9", file_scope(), 600_000, 1);
+        assert!(auth.verify_and_consume(&other).is_ok());
     }
 
     #[test]
