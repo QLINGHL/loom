@@ -18,19 +18,32 @@
 //!   delegation is dead — [`DelegationRegistry::check`] refuses it even
 //!   though the underlying token may not have expired yet, and
 //!   [`DelegationRegistry::sweep_expired`] revokes the token outright so a
-//!   stale copy cannot be used through the raw authority either. The local
+//!   stale copy cannot be used through the raw authority either. Death is
+//!   final: a heartbeat that arrives after the lease has lapsed is refused
+//!   and does not resurrect the delegation — otherwise the peer could
+//!   unilaterally undo the disconnect expiry by reconnecting late, and the
+//!   local agent could not tell a live delegation from a revived one. The
+//!   local
 //!   agent must stop instead of acting on a device it can no longer reach:
 //!   "disconnected" is a status the caller can see, and "expired" is a
 //!   hard refusal, never a silent pass.
 //!
-//! Two honest simplifications, in line with the rest of this prototype:
+//! The attestation also bounds the delegation's lifetime: a delegation may
+//! not outlive the proof that justified it, so `delegate` refuses a ttl
+//! that would expire after the attestation does. And delegation is
+//! single-hop, enforced rather than merely documented: only a root token
+//! may be delegated cross-device. A token that was itself delegated, or
+//! locally attenuated from a root, cannot be re-exported to another device
+//! — that chain (A narrows to B, B narrows to C) is exactly how authority
+//! ends up somewhere nobody intended (doc ch. 13), and a real multi-hop
+//! design would need an attestation chain, which is out of scope.
+//!
+//! One honest simplification, in line with the rest of this prototype:
 //! attestation here is an HMAC-signed *placeholder* measurement, not
 //! hardware remote attestation (no TPM / secure enclave is involved — a
 //! real deployment would verify a hardware-signed quote against a known
 //! measurement allowlist, and the `expected_measurement` argument is where
-//! that allowlist plugs in); and delegation is single-hop only, so a
-//! delegated capability cannot itself be re-delegated to a third device
-//! (that would need an attestation chain, which is out of scope).
+//! that allowlist plugs in).
 //!
 //! Time, as everywhere in this crate, comes from the injected [`Clock`]:
 //! the lease counts silence since the last heartbeat (or delegation, if
@@ -219,6 +232,18 @@ pub enum DelegationError {
     LeaseExpired { cap_id: u64, device_id: String, lease_ms: u64, silent_ms: u64 },
     UnknownDelegation { cap_id: u64 },
     Revoked { cap_id: u64 },
+    /// The requested delegation would outlive the attestation that
+    /// justified it.
+    ExceedsAttestation { cap_expires_ms: u64, attestation_expires_ms: u64 },
+    /// Only a root token may be delegated cross-device; this parent was
+    /// itself delegated or locally attenuated.
+    ReDelegation { cap_id: u64 },
+    /// Zero ttl or zero lease: a delegation that is dead on arrival is a
+    /// caller bug, not a grant.
+    InvalidDuration { ttl_ms: u64, lease_ms: u64 },
+    /// The presented token's holder is not the device this delegation was
+    /// recorded for.
+    HolderMismatch { cap_id: u64, expected: String, got: String },
 }
 
 impl std::fmt::Display for DelegationError {
@@ -236,6 +261,21 @@ impl std::fmt::Display for DelegationError {
             DelegationError::Revoked { cap_id } => {
                 write!(f, "delegation {cap_id} has been revoked")
             }
+            DelegationError::ExceedsAttestation { cap_expires_ms, attestation_expires_ms } => write!(
+                f,
+                "delegation would expire at {cap_expires_ms}, after its attestation expires at {attestation_expires_ms}"
+            ),
+            DelegationError::ReDelegation { cap_id } => write!(
+                f,
+                "capability {cap_id} is not a root token and cannot be re-delegated cross-device"
+            ),
+            DelegationError::InvalidDuration { ttl_ms, lease_ms } => {
+                write!(f, "invalid delegation duration: ttl {ttl_ms}ms, lease {lease_ms}ms")
+            }
+            DelegationError::HolderMismatch { cap_id, expected, got } => write!(
+                f,
+                "delegation {cap_id} was recorded for device {expected}, not holder {got}"
+            ),
         }
     }
 }
@@ -339,8 +379,31 @@ impl DelegationRegistry {
         request: DelegationRequest<'_>,
     ) -> Result<DelegatedCapability, DelegationError> {
         self.verifier.verify(request.attestation, request.device_id, request.expected_measurement)?;
-        let cap = auth.attenuate(request.parent, request.device_id, request.narrower, request.ttl_ms)?;
+        if request.ttl_ms == 0 || request.lease_ms == 0 {
+            return Err(DelegationError::InvalidDuration {
+                ttl_ms: request.ttl_ms,
+                lease_ms: request.lease_ms,
+            });
+        }
+        // Single-hop, enforced: only the owning device's root grant may
+        // cross devices. A delegated or locally attenuated token being
+        // re-exported is a delegation chain, refused before anything is
+        // created.
+        if request.parent.claims.parent.is_some() {
+            return Err(DelegationError::ReDelegation { cap_id: request.parent.id() });
+        }
         let now = self.clock.now_ms();
+        // The delegation may not outlive the attestation that justified
+        // it: checking the proof only at delegate time while minting a
+        // longer-lived token would let authority survive the proof.
+        let cap_expires_ms = now.saturating_add(request.ttl_ms);
+        if cap_expires_ms > request.attestation.expires_ms {
+            return Err(DelegationError::ExceedsAttestation {
+                cap_expires_ms,
+                attestation_expires_ms: request.attestation.expires_ms,
+            });
+        }
+        let cap = auth.attenuate(request.parent, request.device_id, request.narrower, request.ttl_ms)?;
         self.records.insert(
             cap.id(),
             DelegationRecord {
@@ -359,6 +422,11 @@ impl DelegationRegistry {
     }
 
     /// Record contact from the peer device: the lease clock restarts here.
+    /// A heartbeat that arrives after silence already exceeded the lease
+    /// is refused and does not resurrect the delegation — expiry is final,
+    /// and re-establishing authority takes a fresh delegation with a fresh
+    /// attestation, not a late ping. Silence exactly equal to the lease
+    /// is still alive, matching [`check`](Self::check)'s boundary.
     pub fn heartbeat(&mut self, cap_id: u64) -> Result<(), DelegationError> {
         let now = self.clock.now_ms();
         let rec = self
@@ -367,6 +435,14 @@ impl DelegationRegistry {
             .ok_or(DelegationError::UnknownDelegation { cap_id })?;
         if rec.revoked {
             return Err(DelegationError::Revoked { cap_id });
+        }
+        if rec.silent_ms(now) > rec.lease_ms {
+            return Err(DelegationError::LeaseExpired {
+                cap_id,
+                device_id: rec.device_id.clone(),
+                lease_ms: rec.lease_ms,
+                silent_ms: rec.silent_ms(now),
+            });
         }
         rec.last_seen_ms = now;
         rec.disconnected_at_ms = None;
@@ -384,6 +460,16 @@ impl DelegationRegistry {
             .ok_or(DelegationError::UnknownDelegation { cap_id })?;
         if rec.revoked {
             return Err(DelegationError::Revoked { cap_id });
+        }
+        // Reporting a disconnect for an already lease-expired delegation
+        // must not read as success: it is dead, not merely disconnected.
+        if rec.silent_ms(now) > rec.lease_ms {
+            return Err(DelegationError::LeaseExpired {
+                cap_id,
+                device_id: rec.device_id.clone(),
+                lease_ms: rec.lease_ms,
+                silent_ms: rec.silent_ms(now),
+            });
         }
         rec.disconnected_at_ms = Some(now);
         Ok(())
@@ -404,6 +490,13 @@ impl DelegationRegistry {
             .ok_or(DelegationError::UnknownDelegation { cap_id: cap.id() })?;
         if rec.revoked {
             return Err(DelegationError::Revoked { cap_id: cap.id() });
+        }
+        if cap.holder() != rec.device_id {
+            return Err(DelegationError::HolderMismatch {
+                cap_id: cap.id(),
+                expected: rec.device_id.clone(),
+                got: cap.holder().to_string(),
+            });
         }
         let now = self.clock.now_ms();
         if rec.silent_ms(now) > rec.lease_ms {
@@ -779,6 +872,176 @@ mod tests {
         assert!(matches!(
             fx.registry.check(&fx.auth, &stray),
             Err(DelegationError::UnknownDelegation { .. })
+        ));
+    }
+    #[test]
+    fn late_heartbeat_does_not_resurrect_expired_delegation() {
+        let mut fx = Fixture::new();
+        let delegated = fx.delegate_example(); // lease 5_000
+        fx.clock.advance(5_001); // silence exceeds the lease: dead
+        assert!(matches!(
+            fx.registry.heartbeat(delegated.cap_id()),
+            Err(DelegationError::LeaseExpired { silent_ms: 5001, .. })
+        ));
+        // Still dead afterwards: the late ping changed nothing.
+        assert_eq!(fx.registry.status(delegated.cap_id()), Some(DelegationStatus::Expired));
+        assert!(matches!(
+            fx.registry.check(&fx.auth, &delegated.capability),
+            Err(DelegationError::LeaseExpired { .. })
+        ));
+        // And a disconnect report for the corpse is refused too.
+        assert!(matches!(
+            fx.registry.disconnect(delegated.cap_id()),
+            Err(DelegationError::LeaseExpired { .. })
+        ));
+    }
+
+    #[test]
+    fn heartbeat_exactly_at_lease_boundary_still_revives_clock() {
+        let mut fx = Fixture::new();
+        let delegated = fx.delegate_example();
+        fx.clock.advance(5_000); // exactly the lease: still alive
+        fx.registry.heartbeat(delegated.cap_id()).unwrap();
+        fx.clock.advance(5_000);
+        assert!(fx.registry.check(&fx.auth, &delegated.capability).is_ok());
+    }
+
+    #[test]
+    fn delegation_may_not_outlive_its_attestation() {
+        let mut fx = Fixture::new();
+        let parent = fx.phone_cap();
+        // Attestation good for 30 s; a 60 s delegation would outlive it.
+        let att = fx.issuer.issue("glasses-1", MEASUREMENT, 30_000);
+        let err = fx
+            .registry
+            .delegate(
+                &mut fx.auth,
+                DelegationRequest {
+                    device_id: "glasses-1",
+                    attestation: &att,
+                    parent: &parent,
+                    narrower: Scope::new("camera.read", &["/camera/front"], &[Effect::Read]),
+                    ttl_ms: 60_000,
+                    lease_ms: 5_000,
+                    expected_measurement: Some(MEASUREMENT),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DelegationError::ExceedsAttestation { .. }));
+        // Nothing was created and the parent is untouched.
+        assert_eq!(fx.registry.status(2), None);
+        assert!(fx.auth.verify(&parent).is_ok());
+        // Expiring exactly with the attestation is allowed.
+        let ok = fx
+            .registry
+            .delegate(
+                &mut fx.auth,
+                DelegationRequest {
+                    device_id: "glasses-1",
+                    attestation: &att,
+                    parent: &parent,
+                    narrower: Scope::new("camera.read", &["/camera/front"], &[Effect::Read]),
+                    ttl_ms: 30_000,
+                    lease_ms: 5_000,
+                    expected_measurement: Some(MEASUREMENT),
+                },
+            )
+            .unwrap();
+        assert!(fx.registry.check(&fx.auth, &ok.capability).is_ok());
+    }
+
+    #[test]
+    fn zero_ttl_or_zero_lease_is_refused() {
+        let mut fx = Fixture::new();
+        let parent = fx.phone_cap();
+        let att = fx.glasses_attestation();
+        for (ttl_ms, lease_ms) in [(0, 5_000), (60_000, 0)] {
+            let err = fx
+                .registry
+                .delegate(
+                    &mut fx.auth,
+                    DelegationRequest {
+                        device_id: "glasses-1",
+                        attestation: &att,
+                        parent: &parent,
+                        narrower: Scope::new("camera.read", &["/camera/front"], &[Effect::Read]),
+                        ttl_ms,
+                        lease_ms,
+                        expected_measurement: Some(MEASUREMENT),
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(err, DelegationError::InvalidDuration { .. }));
+        }
+        assert_eq!(fx.registry.status(2), None, "refused delegations leave no record");
+    }
+
+    #[test]
+    fn delegated_token_cannot_be_redelegated_to_third_device() {
+        let mut fx = Fixture::new();
+        let delegated = fx.delegate_example(); // phone -> glasses-1
+        let att2 = fx.issuer.issue("watch-1", MEASUREMENT, 600_000);
+        let err = fx
+            .registry
+            .delegate(
+                &mut fx.auth,
+                DelegationRequest {
+                    device_id: "watch-1",
+                    attestation: &att2,
+                    parent: &delegated.capability,
+                    narrower: Scope::new("camera.read", &["/camera/front"], &[Effect::Read]),
+                    ttl_ms: 30_000,
+                    lease_ms: 5_000,
+                    expected_measurement: Some(MEASUREMENT),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DelegationError::ReDelegation { .. }));
+        // The original delegation is unaffected.
+        assert!(fx.registry.check(&fx.auth, &delegated.capability).is_ok());
+    }
+
+    #[test]
+    fn locally_attenuated_token_cannot_be_exported_cross_device() {
+        let mut fx = Fixture::new();
+        let parent = fx.phone_cap();
+        let child = fx
+            .auth
+            .attenuate(
+                &parent,
+                "local-sub-agent",
+                Scope::new("camera.read", &["/camera/front"], &[Effect::Read]),
+                60_000,
+            )
+            .unwrap();
+        let att = fx.glasses_attestation();
+        let err = fx
+            .registry
+            .delegate(
+                &mut fx.auth,
+                DelegationRequest {
+                    device_id: "glasses-1",
+                    attestation: &att,
+                    parent: &child,
+                    narrower: Scope::new("camera.read", &["/camera/front"], &[Effect::Read]),
+                    ttl_ms: 30_000,
+                    lease_ms: 5_000,
+                    expected_measurement: Some(MEASUREMENT),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DelegationError::ReDelegation { .. }));
+    }
+
+    #[test]
+    fn check_refuses_token_whose_holder_is_not_the_recorded_device() {
+        let mut fx = Fixture::new();
+        let delegated = fx.delegate_example();
+        let mut forged = delegated.capability.clone();
+        forged.claims.holder = "watch-1".to_string();
+        assert!(matches!(
+            fx.registry.check(&fx.auth, &forged),
+            Err(DelegationError::HolderMismatch { .. })
         ));
     }
 }
