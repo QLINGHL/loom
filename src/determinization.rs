@@ -15,7 +15,14 @@
 //!   hard budget (max runs, max side effects), and only while its firing
 //!   conditions hold against current world state. Exhaustion disables it.
 //!   Firing a trigger *runs the macro* and returns its plan: the trigger
-//!   is the automatic path, not a separate permission check.
+//!   is the automatic path, not a separate permission check. The budget
+//!   is charged by the engine, not by the caller: every template step
+//!   counts as at least one side effect, so a caller reporting zero
+//!   cannot make a multi-step macro run forever under the cap. An armed
+//!   (or exhausted) trigger cannot be silently re-armed to reset its
+//!   budget — revoking the authorization ([`DetEngine::disarm_trigger`])
+//!   is its own explicit act, after which a fresh authorization may arm
+//!   a new one.
 //!
 //! Macros must be able to go stale, or the system ossifies:
 //! * every macro carries preconditions — checked before each run; failure
@@ -178,6 +185,10 @@ pub enum CompileError {
     NotConfirmed,
     AlreadyCompiled,
     UnknownIntent,
+    /// A tool in the template has no recorded schema version, so the
+    /// macro would not be bound to that tool's interface — the version
+    /// binding (doc ch. 4) must cover every step or it covers nothing.
+    MissingSchemaVersion { tool: String },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +217,15 @@ pub enum TriggerError {
     InsufficientStability { stable_runs: u32, need: u32 },
     BudgetExhausted,
     NotArmed,
+    /// A trigger already exists for this intent (live or exhausted).
+    /// Re-arming would reset the used budget and swap conditions under
+    /// the old authorization; disarm first, then authorize afresh.
+    AlreadyArmed,
+    /// The budget can never pay for one firing: zero runs, or a
+    /// side-effect cap below the template's step count (the per-firing
+    /// floor). Arming it would create an authorization that looks live
+    /// but is dead on arrival.
+    InvalidBudget,
     /// A firing condition does not hold right now. The trigger is not
     /// due — this charges no budget and never runs the macro.
     ConditionNotMet { name: String },
@@ -380,6 +400,17 @@ impl DetEngine {
         if !user_confirmed {
             return Err(CompileError::NotConfirmed);
         }
+        // The schema binding must cover every tool in the template. A
+        // tool the caller never reported a version for would otherwise
+        // be silently unbound: its interface could change and the macro
+        // would keep running (doc ch. 4: version binding is the only
+        // guard against a macro silently doing the wrong thing after a
+        // tool upgrade).
+        for step in &rec.baseline.steps {
+            if !rec.schema_versions.contains_key(&step.tool) {
+                return Err(CompileError::MissingSchemaVersion { tool: step.tool.clone() });
+            }
+        }
         let mut template = rec.baseline.clone();
         let mut slots: Vec<(usize, String)> = rec.slot_paths.iter().cloned().collect();
         slots.sort();
@@ -411,12 +442,25 @@ impl DetEngine {
         mac: &Macro,
         current_versions: &HashMap<String, u32>,
     ) -> Result<(), MacroError> {
-        for (tool, bound) in &mac.schema_versions {
-            if current_versions.get(tool) != Some(bound) {
-                return Err(MacroError::SchemaChanged { tool: tool.clone() });
+        // Check by template tool, not by whatever happens to be in the
+        // bound map: a step whose tool has no binding (or whose current
+        // version is unreported) is a changed interface, not a pass.
+        for step in &mac.template.steps {
+            match mac.schema_versions.get(&step.tool) {
+                Some(bound) if current_versions.get(&step.tool) == Some(bound) => {}
+                _ => return Err(MacroError::SchemaChanged { tool: step.tool.clone() }),
             }
         }
         Ok(())
+    }
+
+    /// Minimum side effects one firing of this macro is charged: the
+    /// template's step count. The engine has no effect registry, so it
+    /// cannot prove any step is side-effect-free — every step counts at
+    /// least one. A caller may report more (it may know a step writes
+    /// twice); it may never report the charge down.
+    fn side_effect_floor(mac: &Macro) -> u32 {
+        mac.template.steps.len() as u32
     }
 
     /// Execute a macro: verify schema binding, check preconditions, fill
@@ -524,6 +568,12 @@ impl DetEngine {
     /// `conditions` are evaluated against world state before every
     /// firing — a trigger with an unmet condition is simply not due.
     /// The budget is a hard cap, not a guideline (doc ch. 4).
+    ///
+    /// Arming over an existing trigger is refused: it would reset the
+    /// used budget to zero and swap conditions under the old
+    /// authorization, resurrecting an exhausted grant in place. Revoke
+    /// with [`DetEngine::disarm_trigger`] first; the fresh authorization
+    /// that follows is then a visible, separate decision.
     pub fn arm_trigger(
         &mut self,
         intent_key: &str,
@@ -534,12 +584,18 @@ impl DetEngine {
         if !explicit_authorization {
             return Err(TriggerError::NotAuthorized);
         }
+        if self.triggers.contains_key(intent_key) {
+            return Err(TriggerError::AlreadyArmed);
+        }
         let mac = self.macros.get(intent_key).ok_or(TriggerError::NoMacro)?;
         if mac.stable_runs < TRIGGER_MIN_STABLE_RUNS {
             return Err(TriggerError::InsufficientStability {
                 stable_runs: mac.stable_runs,
                 need: TRIGGER_MIN_STABLE_RUNS,
             });
+        }
+        if budget.max_runs == 0 || budget.max_side_effects < Self::side_effect_floor(mac) {
+            return Err(TriggerError::InvalidBudget);
         }
         self.triggers.insert(
             intent_key.to_string(),
@@ -555,14 +611,26 @@ impl DetEngine {
         Ok(())
     }
 
-    /// Is this trigger due right now — armed, enabled, budget headroom,
-    /// and every firing condition holds? Pure query: charges nothing
-    /// and runs nothing, so a scheduler can poll it freely.
+    /// Revoke a trigger's authorization without touching its macro: the
+    /// macro stays available for manual (L2) runs, but nothing fires
+    /// automatically again until a fresh explicit authorization arms a
+    /// new trigger. This is the off switch an L3 grant must have —
+    /// previously the only way to stop a trigger was deleting the macro.
+    pub fn disarm_trigger(&mut self, intent_key: &str) -> Result<(), TriggerError> {
+        self.triggers.remove(intent_key).map(|_| ()).ok_or(TriggerError::NotArmed)
+    }
+
+    /// Is this trigger due right now — armed, enabled, budget headroom
+    /// for at least one firing at the engine's side-effect floor, and
+    /// every firing condition holds? Pure query: charges nothing and
+    /// runs nothing, so a scheduler can poll it freely.
     pub fn trigger_ready(&self, intent_key: &str, facts: &dyn Facts) -> bool {
         let Some(trig) = self.triggers.get(intent_key) else { return false };
+        let Some(mac) = self.macros.get(intent_key) else { return false };
         trig.enabled
             && trig.used_runs < trig.budget.max_runs
-            && trig.used_side_effects < trig.budget.max_side_effects
+            && trig.used_side_effects.saturating_add(Self::side_effect_floor(mac))
+                <= trig.budget.max_side_effects
             && trig.conditions.iter().all(|c| c.eval(facts))
     }
 
@@ -572,6 +640,12 @@ impl DetEngine {
     /// macro failure charges nothing either — the budget pays only for
     /// runs that actually happened. If the macro demoted or invalidated
     /// while firing, the trigger goes with it (no dangling trigger).
+    ///
+    /// `side_effects` is the caller's report, and it can only raise the
+    /// charge: the engine charges at least one side effect per template
+    /// step, so reporting zero does not make a multi-step macro free
+    /// under the cap. The budget is checked against that charge *before*
+    /// the macro runs — an unaffordable firing never executes.
     pub fn fire_trigger(
         &mut self,
         intent_key: &str,
@@ -581,9 +655,11 @@ impl DetEngine {
         side_effects: u32,
     ) -> Result<Plan, TriggerError> {
         let trig = self.triggers.get(intent_key).ok_or(TriggerError::NotArmed)?;
+        let floor = self.macros.get(intent_key).map(Self::side_effect_floor).unwrap_or(0);
+        let charge = side_effects.max(floor);
         if !trig.enabled
-            || trig.used_runs + 1 > trig.budget.max_runs
-            || trig.used_side_effects + side_effects > trig.budget.max_side_effects
+            || trig.used_runs.saturating_add(1) > trig.budget.max_runs
+            || trig.used_side_effects.saturating_add(charge) > trig.budget.max_side_effects
         {
             self.triggers.get_mut(intent_key).expect("checked").enabled = false;
             return Err(TriggerError::BudgetExhausted);
@@ -606,7 +682,7 @@ impl DetEngine {
         };
         let trig = self.triggers.get_mut(intent_key).expect("trigger still armed");
         trig.used_runs += 1;
-        trig.used_side_effects += side_effects;
+        trig.used_side_effects = trig.used_side_effects.saturating_add(charge);
         self.record_served(ServedBy::Trigger);
         Ok(plan)
     }
@@ -915,6 +991,119 @@ mod tests {
             det.served_counts(),
             ServedCounts { l0_model: 2, l1_cache: 1, l2_macro: 1, l3_trigger: 0 }
         );
+    }
+
+    #[test]
+    fn trigger_charge_has_a_floor_the_caller_cannot_report_down() {
+        // The template has 2 steps, so one firing costs at least 2 side
+        // effects no matter what the caller reports.
+        let mut det = stable_engine_with_trigger();
+        let budget = TriggerBudget { max_runs: 10, max_side_effects: 3 };
+        det.arm_trigger(INTENT, true, vec![], budget).unwrap();
+        det.fire_trigger(INTENT, &slot_values("2026-12-24"), &free_facts(), &versions(), 0)
+            .unwrap();
+        assert_eq!(det.trigger_for(INTENT).unwrap().used_side_effects, 2, "0 reported, 2 charged");
+        // Remaining headroom (1) is below the floor (2): not ready, and
+        // firing is refused *before* the macro runs.
+        assert!(!det.trigger_ready(INTENT, &free_facts()));
+        let stable_before = det.macro_for(INTENT).unwrap().stable_runs;
+        assert_eq!(
+            det.fire_trigger(INTENT, &slot_values("2026-12-24"), &free_facts(), &versions(), 0),
+            Err(TriggerError::BudgetExhausted)
+        );
+        assert_eq!(det.macro_for(INTENT).unwrap().stable_runs, stable_before, "macro never ran");
+        assert!(!det.trigger_for(INTENT).unwrap().enabled);
+    }
+
+    #[test]
+    fn trigger_caller_report_can_only_raise_the_charge() {
+        let mut det = stable_engine_with_trigger();
+        let budget = TriggerBudget { max_runs: 10, max_side_effects: 50 };
+        det.arm_trigger(INTENT, true, vec![], budget).unwrap();
+        det.fire_trigger(INTENT, &slot_values("2026-12-24"), &free_facts(), &versions(), 5)
+            .unwrap();
+        assert_eq!(det.trigger_for(INTENT).unwrap().used_side_effects, 5);
+        // An absurd report is a budget refusal, not an overflow panic,
+        // and the macro does not run.
+        let stable_before = det.macro_for(INTENT).unwrap().stable_runs;
+        assert_eq!(
+            det.fire_trigger(
+                INTENT,
+                &slot_values("2026-12-24"),
+                &free_facts(),
+                &versions(),
+                u32::MAX
+            ),
+            Err(TriggerError::BudgetExhausted)
+        );
+        assert_eq!(det.macro_for(INTENT).unwrap().stable_runs, stable_before);
+    }
+
+    #[test]
+    fn rearming_cannot_reset_the_budget_disarm_is_the_off_switch() {
+        let mut det = stable_engine_with_trigger();
+        let budget = TriggerBudget { max_runs: 1, max_side_effects: 50 };
+        det.arm_trigger(INTENT, true, vec![], budget).unwrap();
+        det.fire_trigger(INTENT, &slot_values("2026-12-24"), &free_facts(), &versions(), 1)
+            .unwrap();
+        // Live or exhausted, re-arming over the existing trigger is
+        // refused and leaves it untouched — no in-place resurrection.
+        assert_eq!(
+            det.arm_trigger(INTENT, true, vec![], TriggerBudget { max_runs: 99, max_side_effects: 99 }),
+            Err(TriggerError::AlreadyArmed)
+        );
+        let trig = det.trigger_for(INTENT).unwrap();
+        assert_eq!(trig.used_runs, 1);
+        assert_eq!(trig.budget.max_runs, 1);
+        // Disarm revokes the authorization; the macro survives for
+        // manual runs, and only then may a fresh authorization re-arm.
+        det.disarm_trigger(INTENT).unwrap();
+        assert_eq!(
+            det.fire_trigger(INTENT, &slot_values("2026-12-24"), &free_facts(), &versions(), 1),
+            Err(TriggerError::NotArmed)
+        );
+        det.run_macro(INTENT, &slot_values("2026-12-24"), &free_facts(), &versions()).unwrap();
+        det.arm_trigger(INTENT, true, vec![], budget).unwrap();
+        assert_eq!(det.trigger_for(INTENT).unwrap().used_runs, 0);
+        assert_eq!(det.disarm_trigger("unknown.intent"), Err(TriggerError::NotArmed));
+    }
+
+    #[test]
+    fn trigger_budget_that_can_never_pay_is_refused_at_arm_time() {
+        let mut det = stable_engine_with_trigger();
+        assert_eq!(
+            det.arm_trigger(INTENT, true, vec![], TriggerBudget { max_runs: 0, max_side_effects: 50 }),
+            Err(TriggerError::InvalidBudget)
+        );
+        // Side-effect cap below the 2-step floor: dead on arrival.
+        assert_eq!(
+            det.arm_trigger(INTENT, true, vec![], TriggerBudget { max_runs: 5, max_side_effects: 1 }),
+            Err(TriggerError::InvalidBudget)
+        );
+        assert!(det.trigger_for(INTENT).is_none(), "no trigger was created");
+        // Exactly the floor is a valid, single-firing budget.
+        det.arm_trigger(INTENT, true, vec![], TriggerBudget { max_runs: 5, max_side_effects: 2 })
+            .unwrap();
+    }
+
+    #[test]
+    fn macro_compile_requires_schema_binding_for_every_tool() {
+        let mut det = DetEngine::new();
+        // Caller reports a version for only one of the two tools.
+        let partial = HashMap::from([("flight.search".to_string(), 1)]);
+        for i in 1..=5 {
+            det.record_success(&trip_plan(&format!("2026-11-0{i}")), &partial);
+        }
+        assert_eq!(
+            det.compile_macro(INTENT, true),
+            Err(CompileError::MissingSchemaVersion { tool: "cal.write".to_string() })
+        );
+        assert!(det.macro_for(INTENT).is_none(), "no half-bound macro");
+        // Once the full version set is reported, compilation succeeds
+        // and the binding covers both tools.
+        det.record_success(&trip_plan("2026-11-06"), &versions());
+        let mac = det.compile_macro(INTENT, true).unwrap();
+        assert_eq!(mac.schema_versions.len(), 2);
     }
 
     #[test]
