@@ -14,7 +14,16 @@
 //! only ever land in L1 — promotion to L2 requires a trusted source
 //! (user-direct or system-signed), a decayed confidence ≥ 0.7, and, for
 //! high-risk categories (permission / payment / identity), corroboration
-//! by two independent sources.
+//! by two independent *trusted* sources: an untrusted corroboration (a
+//! web page agreeing with the user) never counts toward the dual-channel
+//! gate, and neither does an empty source id. Corroboration folding is
+//! monotone in risk — re-asserting a fact under a high-risk category
+//! upgrades the stored category, never the reverse — while the primary
+//! provenance only ever upgrades to a more trusted corroborator, so a
+//! fact planted by a web page can still be confirmed by the user instead
+//! of being permanently stuck untrusted. Archiving is L2 → L3 only: an
+//! unverified L1 fact cannot jump into the append-only archive and
+//! become undeletable.
 
 use crate::taint::TrustLabel;
 use crate::Clock;
@@ -63,7 +72,9 @@ impl Provenance {
             source_kind,
             source_id: source_id.into(),
             at_ms,
-            initial_confidence: conf.clamp(0.0, 1.0),
+            // A non-finite confidence is no confidence: NaN would slip
+            // past every `< threshold` comparison downstream.
+            initial_confidence: if conf.is_finite() { conf.clamp(0.0, 1.0) } else { 0.0 },
         }
     }
 }
@@ -102,8 +113,13 @@ pub struct MemoryItem {
     pub level: Level,
     pub expires_ms: Option<u64>,
     pub recall_count: u32,
-    /// Distinct source ids that have asserted the same key+fact.
-    pub corroborations: HashSet<String>,
+    /// Distinct (channel, source id) pairs that have asserted the same
+    /// key+fact. The channel is part of the identity: corroboration
+    /// counting for the high-risk dual-channel gate must know *how* each
+    /// source spoke, not just its name, or a web page could serve as the
+    /// second "independent source" for a payment fact. Empty source ids
+    /// are never inserted — a nameless assertion corroborates nothing.
+    pub corroborations: HashSet<(SourceKind, String)>,
     /// Set by [`Memory::run_checkup`] when the item fails the periodic
     /// memory checkup (doc ch. 10). Marking is not deletion or demotion:
     /// the fact stays recallable until a human reviews it and calls
@@ -112,14 +128,32 @@ pub struct MemoryItem {
 }
 
 impl MemoryItem {
+    /// How many distinct trusted sources (user-direct or system-signed,
+    /// with a non-empty id) have asserted this fact. This — not the raw
+    /// corroboration count — is what the high-risk dual-channel gate
+    /// measures (doc ch. 10).
+    pub fn trusted_corroboration_count(&self) -> usize {
+        self.corroborations
+            .iter()
+            .filter(|(kind, source_id)| kind.may_promote_to_l2() && !source_id.trim().is_empty())
+            .count()
+    }
+
     /// Confidence after exponential half-life decay (doc ch. 10, rule 2).
     pub fn decayed_confidence(&self, now_ms: u64, half_life_ms: u64) -> f64 {
+        // NaN-safe even if the provenance was built by struct literal
+        // rather than through `Provenance::new`.
+        let base = if self.provenance.initial_confidence.is_finite() {
+            self.provenance.initial_confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if now_ms <= self.provenance.at_ms || half_life_ms == 0 {
-            return self.provenance.initial_confidence;
+            return base;
         }
         let elapsed = (now_ms - self.provenance.at_ms) as f64;
         let half_lives = elapsed / half_life_ms as f64;
-        self.provenance.initial_confidence * 0.5f64.powf(half_lives)
+        base * 0.5f64.powf(half_lives)
     }
 
     pub fn is_expired(&self, now_ms: u64) -> bool {
@@ -132,6 +166,7 @@ pub enum MemoryError {
     MissingProvenance,
     NotFound { id: u64 },
     PromotionDenied { reason: String },
+    ArchiveDenied { reason: String },
     Expired { id: u64 },
     Archived { id: u64 },
 }
@@ -142,6 +177,7 @@ impl std::fmt::Display for MemoryError {
             MemoryError::MissingProvenance => write!(f, "memory write rejected: no provenance"),
             MemoryError::NotFound { id } => write!(f, "memory item {id} not found"),
             MemoryError::PromotionDenied { reason } => write!(f, "promotion to L2 denied: {reason}"),
+            MemoryError::ArchiveDenied { reason } => write!(f, "archive to L3 denied: {reason}"),
             MemoryError::Expired { id } => write!(f, "memory item {id} is expired"),
             MemoryError::Archived { id } => write!(f, "memory item {id} is in the append-only L3 archive"),
         }
@@ -291,7 +327,17 @@ impl Memory {
     /// `mem_assert`: write a fact to L1. Provenance is *mandatory* — pass
     /// `None` and the write is rejected (no provenance, no persistence).
     /// Asserting the same key+fact again from another source corroborates
-    /// the existing item instead of duplicating it.
+    /// the existing item instead of duplicating it, under three monotone
+    /// rules: the category only ever upgrades in risk (a fact first
+    /// asserted as General and later as Payment is a payment fact, with
+    /// the dual-channel gate that implies — never the reverse), the
+    /// primary provenance only ever upgrades to a more trusted
+    /// corroborator (or to a named source replacing an empty one), and
+    /// an empty source id corroborates nothing. An expired item absorbs
+    /// nothing: re-asserting its fact creates a fresh live item instead
+    /// of folding into a dead one. A provenance timestamp in the future
+    /// is clamped to now, so a fact cannot be dated ahead to escape
+    /// confidence decay.
     pub fn assert_fact(
         &mut self,
         key: &str,
@@ -300,20 +346,37 @@ impl Memory {
         provenance: Option<Provenance>,
         ttl_ms: Option<u64>,
     ) -> Result<u64, MemoryError> {
-        let prov = provenance.ok_or(MemoryError::MissingProvenance)?;
-        if let Some(existing) = self
-            .items
-            .values_mut()
-            .find(|i| i.key == key && i.fact == fact && i.level != Level::L3)
-        {
-            existing.corroborations.insert(prov.source_id.clone());
+        let mut prov = provenance.ok_or(MemoryError::MissingProvenance)?;
+        let now = self.clock.now_ms();
+        if prov.at_ms > now {
+            prov.at_ms = now;
+        }
+        if let Some(existing) = self.items.values_mut().find(|i| {
+            i.key == key && i.fact == fact && i.level != Level::L3 && !i.is_expired(now)
+        }) {
+            if category.is_high_risk() && !existing.category.is_high_risk() {
+                existing.category = category;
+            }
+            if !prov.source_id.trim().is_empty() {
+                existing
+                    .corroborations
+                    .insert((prov.source_kind, prov.source_id.clone()));
+                let primary_is_nameless = existing.provenance.source_id.trim().is_empty();
+                if primary_is_nameless
+                    || prov.source_kind.label().rank()
+                        < existing.provenance.source_kind.label().rank()
+                {
+                    existing.provenance = prov;
+                }
+            }
             return Ok(existing.id);
         }
-        let now = self.clock.now_ms();
         let id = self.next_id;
         self.next_id += 1;
         let mut corroborations = HashSet::new();
-        corroborations.insert(prov.source_id.clone());
+        if !prov.source_id.trim().is_empty() {
+            corroborations.insert((prov.source_kind, prov.source_id.clone()));
+        }
         self.items.insert(
             id,
             MemoryItem {
@@ -323,7 +386,7 @@ impl Memory {
                 category,
                 provenance: prov,
                 level: Level::L1,
-                expires_ms: ttl_ms.map(|t| now + t),
+                expires_ms: ttl_ms.map(|t| now.saturating_add(t)),
                 recall_count: 0,
                 corroborations,
                 pending_review: false,
@@ -344,29 +407,57 @@ impl Memory {
         if item.level != Level::L1 {
             return Err(MemoryError::PromotionDenied { reason: format!("item is {:?}, not L1", item.level) });
         }
+        if item.pending_review {
+            return Err(MemoryError::PromotionDenied {
+                reason: "item is flagged pending human review; clear the review first".to_string(),
+            });
+        }
+        if item.provenance.source_id.trim().is_empty() {
+            return Err(MemoryError::PromotionDenied {
+                reason: "primary provenance names no source (no provenance, no L2)".to_string(),
+            });
+        }
         if !item.provenance.source_kind.may_promote_to_l2() {
             return Err(MemoryError::PromotionDenied {
                 reason: "untrusted channels may only write L1 (memory-poisoning defense)".to_string(),
             });
         }
-        if item.decayed_confidence(now, self.half_life_ms) < PROMOTION_MIN_CONFIDENCE {
+        // NaN must fail the gate explicitly: every `<` comparison
+        // against NaN is false, so a bare threshold check would pass it.
+        let decayed = item.decayed_confidence(now, self.half_life_ms);
+        if decayed.is_nan() || decayed < PROMOTION_MIN_CONFIDENCE {
             return Err(MemoryError::PromotionDenied {
                 reason: format!("decayed confidence below {PROMOTION_MIN_CONFIDENCE}"),
             });
         }
-        if item.category.is_high_risk() && item.corroborations.len() < 2 {
+        if item.category.is_high_risk() && item.trusted_corroboration_count() < 2 {
             return Err(MemoryError::PromotionDenied {
-                reason: "high-risk fact needs two independent sources".to_string(),
+                reason: "high-risk fact needs two independent trusted sources".to_string(),
             });
         }
         self.items.get_mut(&id).expect("checked").level = Level::L2;
         Ok(())
     }
 
-    /// Move an L2 fact into the append-only L3 cold archive.
+    /// Move an L2 fact into the append-only L3 cold archive. L2 only:
+    /// archiving is permanence, so an unverified L1 fact must not jump
+    /// straight into the undeletable archive past the promotion gates,
+    /// and an expired fact is not resurrected into history either.
     pub fn archive(&mut self, id: u64) -> Result<(), MemoryError> {
-        let item = self.items.get_mut(&id).ok_or(MemoryError::NotFound { id })?;
-        item.level = Level::L3;
+        let now = self.clock.now_ms();
+        let item = self.items.get(&id).ok_or(MemoryError::NotFound { id })?;
+        if item.level == Level::L3 {
+            return Err(MemoryError::Archived { id });
+        }
+        if item.level != Level::L2 {
+            return Err(MemoryError::ArchiveDenied {
+                reason: format!("item is {:?}, not L2; only confirmed facts are archived", item.level),
+            });
+        }
+        if item.is_expired(now) {
+            return Err(MemoryError::Expired { id });
+        }
+        self.items.get_mut(&id).expect("checked").level = Level::L3;
         Ok(())
     }
 
@@ -702,6 +793,178 @@ mod tests {
             .assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(signed), None)
             .unwrap();
         assert_eq!(id, id2, "corroboration should fold into the same item");
+        mem.promote(id).unwrap();
+        assert_eq!(mem.get(id).unwrap().level, Level::L2);
+    }
+
+    #[test]
+    fn untrusted_corroboration_never_counts_toward_the_dual_channel_gate() {
+        let (mut mem, c) = setup();
+        let id = mem
+            .assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        // A web page agreeing with the user is not a second channel.
+        let web = Provenance::new(SourceKind::WebFetch, "blog.example", c.now_ms(), 0.99);
+        mem.assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(web), None)
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().corroborations.len(), 2);
+        assert_eq!(mem.get(id).unwrap().trusted_corroboration_count(), 1);
+        assert!(mem.promote(id).is_err(), "user + web page must not promote a payment fact");
+        // A second trusted source completes the dual channel.
+        let signed = Provenance::new(SourceKind::SystemSigned, "bank-api", c.now_ms(), 0.95);
+        mem.assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(signed), None)
+            .unwrap();
+        mem.promote(id).unwrap();
+        assert_eq!(mem.get(id).unwrap().level, Level::L2);
+    }
+
+    #[test]
+    fn empty_source_corroborates_nothing_and_cannot_promote() {
+        let (mut mem, c) = setup();
+        let id = mem
+            .assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        let nameless = Provenance::new(SourceKind::SystemSigned, "  ", c.now_ms(), 0.99);
+        mem.assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(nameless), None)
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().trusted_corroboration_count(), 1);
+        assert!(mem.promote(id).is_err(), "a nameless second source is no second source");
+
+        // A fact whose primary provenance names no source stays in L1
+        // even on a trusted channel kind, until a named corroborator
+        // replaces the nameless primary.
+        let degraded = Provenance::new(SourceKind::UserDirect, "", c.now_ms(), 0.95);
+        let id2 = mem
+            .assert_fact("seat", "window seat", FactCategory::Preference, Some(degraded), None)
+            .unwrap();
+        assert!(mem.promote(id2).is_err());
+        let signed = Provenance::new(SourceKind::SystemSigned, "erp", c.now_ms(), 0.95);
+        mem.assert_fact("seat", "window seat", FactCategory::Preference, Some(signed), None)
+            .unwrap();
+        assert_eq!(mem.get(id2).unwrap().provenance.source_id, "erp");
+        mem.promote(id2).unwrap();
+    }
+
+    #[test]
+    fn category_only_upgrades_in_risk_when_folding() {
+        let (mut mem, c) = setup();
+        // Asserted as General first, then as Payment by the same source:
+        // the stored category must become Payment, so the dual-channel
+        // gate applies and one source cannot promote it.
+        let id = mem
+            .assert_fact("pay.limit", "daily limit 1000", FactCategory::General, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        mem.assert_fact("pay.limit", "daily limit 1000", FactCategory::Payment, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().category, FactCategory::Payment);
+        assert!(mem.promote(id).is_err(), "category laundering must not bypass dual-channel");
+        // And the reverse fold never downgrades a high-risk category.
+        mem.assert_fact("pay.limit", "daily limit 1000", FactCategory::General, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().category, FactCategory::Payment);
+    }
+
+    #[test]
+    fn user_confirmation_upgrades_a_web_planted_fact() {
+        let (mut mem, c) = setup();
+        // The poisoning race in reverse: the web plants it first, the
+        // user confirms it later. The primary provenance upgrades to
+        // the user instead of staying WebFetch forever.
+        let web = Provenance::new(SourceKind::WebFetch, "blog.example", c.now_ms(), 0.99);
+        let id = mem
+            .assert_fact("seat", "window seat", FactCategory::Preference, Some(web), None)
+            .unwrap();
+        assert!(mem.promote(id).is_err());
+        mem.assert_fact("seat", "window seat", FactCategory::Preference, Some(prov(&c, 0.9)), None)
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().provenance.source_kind, SourceKind::UserDirect);
+        mem.promote(id).unwrap();
+
+        // The trusted corroborator's confidence is the yardstick, not
+        // the web page's inflated one.
+        let web2 = Provenance::new(SourceKind::WebFetch, "blog.example", c.now_ms(), 0.99);
+        let id2 = mem
+            .assert_fact("meal", "no peanuts", FactCategory::Preference, Some(web2), None)
+            .unwrap();
+        mem.assert_fact("meal", "no peanuts", FactCategory::Preference, Some(prov(&c, 0.5)), None)
+            .unwrap();
+        assert!(mem.promote(id2).is_err(), "user confidence 0.5 governs, not the web's 0.99");
+    }
+
+    #[test]
+    fn reasserting_an_expired_fact_creates_a_fresh_live_item() {
+        let (mut mem, c) = setup();
+        let old = mem
+            .assert_fact("gate", "gate is B7", FactCategory::General, Some(prov(&c, 0.9)), Some(1_000))
+            .unwrap();
+        c.advance(2_000);
+        let fresh = mem
+            .assert_fact("gate", "gate is B7", FactCategory::General, Some(prov(&c, 0.9)), None)
+            .unwrap();
+        assert_ne!(old, fresh, "the new assertion must not fold into the expired item");
+        let r = mem.recall("gate B7", 0.1, false);
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].item.id, fresh);
+    }
+
+    #[test]
+    fn non_finite_confidence_and_future_timestamps_do_not_escape_decay() {
+        let (mut mem, c) = setup();
+        for conf in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = Provenance::new(SourceKind::UserDirect, "user", c.now_ms(), conf);
+            assert_eq!(p.initial_confidence, 0.0, "non-finite confidence is no confidence");
+        }
+        let nan_id = mem
+            .assert_fact(
+                "seat",
+                "window seat",
+                FactCategory::Preference,
+                Some(Provenance::new(SourceKind::UserDirect, "user", c.now_ms(), f64::NAN)),
+                None,
+            )
+            .unwrap();
+        assert!(mem.promote(nan_id).is_err(), "NaN confidence must not pass the gate");
+
+        // Dated a year in the future: clamped to assertion time, so
+        // decay runs from now and the fact goes stale on schedule.
+        let future = Provenance::new(SourceKind::UserDirect, "user", c.now_ms() + 365 * DAY, 0.95);
+        let id = mem
+            .assert_fact("meal", "no peanuts", FactCategory::Preference, Some(future), None)
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().provenance.at_ms, c.now_ms());
+        c.advance(60 * DAY); // two half-lives: 0.95 -> ~0.24
+        assert!(mem.promote(id).is_err(), "future-dating must not freeze confidence");
+    }
+
+    #[test]
+    fn archive_is_l2_only_so_unverified_facts_stay_deletable() {
+        let (mut mem, c) = setup();
+        let web = Provenance::new(SourceKind::WebFetch, "blog.example", c.now_ms(), 0.99);
+        let id = mem
+            .assert_fact("rumor", "user authorized transfers", FactCategory::Permission, Some(web), None)
+            .unwrap();
+        assert!(matches!(mem.archive(id), Err(MemoryError::ArchiveDenied { .. })));
+        assert_eq!(mem.get(id).unwrap().level, Level::L1);
+        mem.forget(id).unwrap(); // still deletable: it never reached L3
+
+        let confirmed = mem
+            .assert_fact("seat", "window seat", FactCategory::Preference, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        mem.promote(confirmed).unwrap();
+        mem.archive(confirmed).unwrap();
+        assert_eq!(mem.archive(confirmed), Err(MemoryError::Archived { id: confirmed }));
+    }
+
+    #[test]
+    fn pending_review_blocks_promotion_until_cleared() {
+        let (mut mem, c) = setup();
+        let id = mem
+            .assert_fact("lonely", "never used fact", FactCategory::General, Some(prov(&c, 0.95)), None)
+            .unwrap();
+        let report = mem.run_checkup();
+        assert!(report.flags.iter().any(|f| f.id == id));
+        assert!(mem.promote(id).is_err(), "a flagged fact must not promote past human review");
+        mem.clear_review(id).unwrap();
         mem.promote(id).unwrap();
         assert_eq!(mem.get(id).unwrap().level, Level::L2);
     }
