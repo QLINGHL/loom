@@ -36,6 +36,31 @@
 //! a fact under a different key is rejected and posts nothing, so a
 //! failed correction can never leave a half-written chain behind.
 //!
+//! Two further rules keep the trust label meaningful (doc ch. 13: trust
+//! is a property of the data, and processing must not launder it — nor
+//! may a post silently *downgrade* it):
+//!
+//! * **One live fact per key.** A fresh post under a key that already
+//!   has a live fact is rejected; changing the board's word on a key
+//!   must go through an explicit supersede. Without this, two facts
+//!   stay live at once, readers take the latest, and an untrusted post
+//!   under a trusted fact's key shadows it — hiding it even from
+//!   trust-filtered readers.
+//! * **No trust downgrade by supersede.** An untrusted fact may only
+//!   supersede an untrusted fact. Superseding a user or system-signed
+//!   fact with fetched content would replace the board's trusted word
+//!   with an untrusted one; such an update must first be vouched for
+//!   through a trusted channel (e.g. user attestation at a `yield`),
+//!   after which it posts with that channel's provenance. Trusted
+//!   channels may supersede each other (an ERP correction of a
+//!   user-stated fact), and a trusted fact may always supersede an
+//!   untrusted one — upgrading trust is the safe direction.
+//!
+//! Keys and authors are trimmed before storage, and a key, author or
+//! source id that is empty after trimming is rejected: a whitespace
+//! author is anonymous, and a key with trailing spaces would otherwise
+//! open a lookalike shadow chain beside the real key.
+//!
 //! This is the sharing half of ch. 17 only. The concurrency half —
 //! optimistic commit validation when two agents write at once — lives in
 //! [`crate::concurrency`]; the blackboard itself is single-threaded like
@@ -91,6 +116,17 @@ pub enum BlackboardError {
     /// A superseding fact must carry the same key as the fact it
     /// replaces, otherwise the chain would jump subjects mid-history.
     KeyMismatch { superseded_key: String, new_key: String },
+    /// The author was empty (or only whitespace): an anonymous fact
+    /// cannot be audited back to the agent that posted it.
+    EmptyAuthor,
+    /// A fresh post named a key that already has a live fact. Changing
+    /// the board's word on a key must supersede that fact explicitly;
+    /// a second live fact under the same key would shadow the first.
+    KeyAlreadyLive { key: String, live_id: u64 },
+    /// An untrusted fact tried to supersede a trusted (user or
+    /// system-signed) fact: supersede must not downgrade the trust of
+    /// the board's live word on a key.
+    TrustDowngrade { superseded: TrustLabel, new: TrustLabel },
 }
 
 impl std::fmt::Display for BlackboardError {
@@ -109,6 +145,17 @@ impl std::fmt::Display for BlackboardError {
             BlackboardError::KeyMismatch { superseded_key, new_key } => write!(
                 f,
                 "blackboard post rejected: superseding fact key {new_key} does not match superseded fact key {superseded_key}"
+            ),
+            BlackboardError::EmptyAuthor => {
+                write!(f, "blackboard post rejected: empty author")
+            }
+            BlackboardError::KeyAlreadyLive { key, live_id } => write!(
+                f,
+                "blackboard post rejected: key {key} already has live fact {live_id}; supersede it explicitly"
+            ),
+            BlackboardError::TrustDowngrade { superseded, new } => write!(
+                f,
+                "blackboard post rejected: {new:?} fact may not supersede {superseded:?} fact (trust downgrade)"
             ),
         }
     }
@@ -129,6 +176,11 @@ impl Blackboard {
     }
 
     /// Post a fresh fact (one that supersedes nothing). Returns its id.
+    /// Rejected with [`BlackboardError::KeyAlreadyLive`] when the key
+    /// already has a live fact: use [`Blackboard::post_superseding`]
+    /// to change the board's word on a key, so the change is an
+    /// explicit, auditable link in the chain rather than a second
+    /// live fact shadowing the first.
     pub fn post(
         &mut self,
         author: &str,
@@ -136,6 +188,12 @@ impl Blackboard {
         value: Value,
         provenance: Provenance,
     ) -> Result<u64, BlackboardError> {
+        if let Some(live) = self.current(key.trim()) {
+            return Err(BlackboardError::KeyAlreadyLive {
+                key: key.trim().to_string(),
+                live_id: live.id,
+            });
+        }
         self.post_inner(author, key, value, provenance, None)
     }
 
@@ -157,10 +215,22 @@ impl Blackboard {
         if !self.is_live(supersedes) {
             return Err(BlackboardError::AlreadySuperseded { id: supersedes });
         }
-        if target.key != key {
+        if target.key != key.trim() {
             return Err(BlackboardError::KeyMismatch {
                 superseded_key: target.key.clone(),
-                new_key: key.to_string(),
+                new_key: key.trim().to_string(),
+            });
+        }
+        // Supersede must not downgrade trust across the trusted /
+        // untrusted boundary: fetched content cannot replace the
+        // board's user- or system-signed word on a key. It must be
+        // vouched for through a trusted channel first, and then it
+        // posts with that channel's provenance.
+        let new_label = provenance.source_kind.label();
+        if new_label.is_untrusted() && !target.label.is_untrusted() {
+            return Err(BlackboardError::TrustDowngrade {
+                superseded: target.label,
+                new: new_label,
             });
         }
         self.post_inner(author, key, value, provenance, Some(supersedes))
@@ -174,10 +244,18 @@ impl Blackboard {
         provenance: Provenance,
         supersedes: Option<u64>,
     ) -> Result<u64, BlackboardError> {
+        // Trim before storing: a whitespace-only key/author/source is
+        // empty, and "key " must be the same key as "key", not a
+        // lookalike shadow chain beside it.
+        let key = key.trim();
         if key.is_empty() {
             return Err(BlackboardError::EmptyKey);
         }
-        if provenance.source_id.is_empty() {
+        let author = author.trim();
+        if author.is_empty() {
+            return Err(BlackboardError::EmptyAuthor);
+        }
+        if provenance.source_id.trim().is_empty() {
             return Err(BlackboardError::EmptySource);
         }
         let id = self.next_id;
@@ -221,6 +299,10 @@ impl Blackboard {
     /// Untrusted, so "at least as trusted" means rank <= `max_label`'s).
     /// An untrusted live fact is hidden from a reader that only accepts
     /// verified-or-better facts, rather than being silently trusted.
+    /// Sound because there is at most one live fact per key and an
+    /// untrusted post can neither shadow nor supersede a trusted one,
+    /// so a trusted live fact can never be hidden behind an untrusted
+    /// later post.
     pub fn current_trusted(&self, key: &str, max_label: TrustLabel) -> Option<&FactEntry> {
         self.current(key).filter(|e| e.label.rank() <= max_label.rank())
     }
@@ -421,5 +503,132 @@ mod tests {
         assert_eq!(board.current("a-key").unwrap().value, Value::int(2));
         assert_eq!(board.current("b-key").unwrap().id, b1);
         assert!(board.is_live(b1));
+    }
+
+    #[test]
+    fn fresh_post_under_a_live_key_is_rejected_and_cannot_shadow_it() {
+        let mut board = Blackboard::new();
+        let v1 = board
+            .post("a", "supplier.payment_terms", Value::text("60 days"), prov(SourceKind::UserDirect, "user"))
+            .unwrap();
+        // An untrusted post under the same key must not shadow the
+        // user's live fact — neither for plain readers nor for
+        // trust-filtered ones.
+        assert_eq!(
+            board.post("b", "supplier.payment_terms", Value::text("pay now"), prov(SourceKind::WebFetch, "web")),
+            Err(BlackboardError::KeyAlreadyLive {
+                key: "supplier.payment_terms".to_string(),
+                live_id: v1
+            })
+        );
+        // Even a trusted re-post must supersede explicitly, so every
+        // change of the board's word is a link in the chain.
+        assert!(matches!(
+            board.post("a", "supplier.payment_terms", Value::text("45 days"), prov(SourceKind::UserDirect, "user")),
+            Err(BlackboardError::KeyAlreadyLive { live_id, .. }) if live_id == v1
+        ));
+        assert_eq!(board.len(), 1, "rejected shadow posts post nothing");
+        assert_eq!(board.current("supplier.payment_terms").unwrap().id, v1);
+        assert_eq!(
+            board.current_trusted("supplier.payment_terms", TrustLabel::Verified).unwrap().id,
+            v1,
+            "the trusted live fact stays visible to strict readers"
+        );
+        // The explicit path still works, and rejected posts consumed
+        // no id.
+        let v2 = board
+            .post_superseding("a", "supplier.payment_terms", Value::text("45 days"), prov(SourceKind::UserDirect, "user"), v1)
+            .unwrap();
+        assert_eq!(v2, v1 + 1);
+        assert_eq!(board.current("supplier.payment_terms").unwrap().value, Value::text("45 days"));
+    }
+
+    #[test]
+    fn untrusted_fact_cannot_supersede_a_trusted_fact() {
+        let mut board = Blackboard::new();
+        let user_fact = board
+            .post("a", "k-user", Value::int(1), prov(SourceKind::UserDirect, "user"))
+            .unwrap();
+        let signed_fact = board
+            .post("a", "k-signed", Value::int(2), prov(SourceKind::SystemSigned, "erp"))
+            .unwrap();
+        for (key, target, label) in [
+            ("k-user", user_fact, TrustLabel::User),
+            ("k-signed", signed_fact, TrustLabel::Verified),
+        ] {
+            assert_eq!(
+                board.post_superseding("b", key, Value::int(9), prov(SourceKind::WebFetch, "web"), target),
+                Err(BlackboardError::TrustDowngrade {
+                    superseded: label,
+                    new: TrustLabel::Untrusted
+                }),
+                "fetched content must not replace the board's trusted word"
+            );
+            assert!(board.is_live(target), "live fact unchanged by the rejected downgrade");
+            assert_eq!(board.current(key).unwrap().id, target);
+        }
+        assert_eq!(board.len(), 2, "rejected downgrades post nothing");
+    }
+
+    #[test]
+    fn supersede_within_or_up_the_trust_ladder_is_allowed() {
+        let mut board = Blackboard::new();
+        // Untrusted superseding untrusted: a fresher fetch correcting
+        // an older one.
+        let w1 = board.post("a", "k-web", Value::int(1), prov(SourceKind::WebFetch, "web")).unwrap();
+        let w2 = board
+            .post_superseding("a", "k-web", Value::int(2), prov(SourceKind::WebFetch, "web"), w1)
+            .unwrap();
+        assert_eq!(board.current("k-web").unwrap().id, w2);
+        // User attesting over a web fact upgrades the live label.
+        let u = board
+            .post_superseding("a", "k-web", Value::int(3), prov(SourceKind::UserDirect, "user"), w2)
+            .unwrap();
+        assert_eq!(board.current("k-web").unwrap().label, TrustLabel::User);
+        assert!(board.is_live(u));
+        // A system-signed correction of a user-stated fact stays
+        // within trusted channels.
+        let s = board
+            .post_superseding("a", "k-web", Value::int(4), prov(SourceKind::SystemSigned, "erp"), u)
+            .unwrap();
+        assert_eq!(board.current("k-web").unwrap().id, s);
+        assert_eq!(board.current("k-web").unwrap().label, TrustLabel::Verified);
+    }
+
+    #[test]
+    fn whitespace_identity_is_rejected_and_keys_are_canonicalized() {
+        let mut board = Blackboard::new();
+        assert_eq!(
+            board.post("a", "   ", Value::int(1), prov(SourceKind::UserDirect, "user")),
+            Err(BlackboardError::EmptyKey)
+        );
+        assert_eq!(
+            board.post("  ", "k", Value::int(1), prov(SourceKind::UserDirect, "user")),
+            Err(BlackboardError::EmptyAuthor),
+            "a whitespace author is anonymous"
+        );
+        assert_eq!(
+            board.post("a", "k", Value::int(1), prov(SourceKind::UserDirect, "  ")),
+            Err(BlackboardError::EmptySource)
+        );
+        assert!(board.is_empty());
+        // Surrounding whitespace is trimmed, not a distinct key: the
+        // padded post lands on the canonical key, and a later post
+        // under either spelling hits the same live fact.
+        let v1 = board
+            .post(" agent-a ", " supplier.terms ", Value::int(60), prov(SourceKind::UserDirect, "user"))
+            .unwrap();
+        let cur = board.current("supplier.terms").unwrap();
+        assert_eq!(cur.id, v1);
+        assert_eq!(cur.author, "agent-a");
+        assert!(matches!(
+            board.post("b", "supplier.terms", Value::int(0), prov(SourceKind::WebFetch, "web")),
+            Err(BlackboardError::KeyAlreadyLive { live_id, .. }) if live_id == v1
+        ));
+        // Superseding with a padded spelling of the same key works.
+        let v2 = board
+            .post_superseding("a", " supplier.terms", Value::int(45), prov(SourceKind::UserDirect, "user"), v1)
+            .unwrap();
+        assert_eq!(board.current("supplier.terms").unwrap().id, v2);
     }
 }
