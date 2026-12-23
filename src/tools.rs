@@ -623,9 +623,9 @@ mod tests {
     fn description_enters_context_spotlighted_and_untrusted() {
         let (reg, _a, _c) = registry_with_counter();
         let ctx = reg.description_as_context("counter.add").unwrap();
-        assert_eq!(ctx.label, TrustLabel::Untrusted);
-        assert!(ctx.value.contains("<<tool-description"));
-        assert!(ctx.value.contains("Add one to the counter."));
+        assert_eq!(ctx.label(), TrustLabel::Untrusted);
+        assert!(ctx.value().contains("<<tool-description"));
+        assert!(ctx.value().contains("Add one to the counter."));
     }
 
     struct DescribedTool {
@@ -699,7 +699,7 @@ mod tests {
             ]
         );
         assert!(reg.verify_assembled(&ctx));
-        assert_eq!(ctx.as_tainted().label, TrustLabel::Untrusted);
+        assert_eq!(ctx.as_tainted().label(), TrustLabel::Untrusted);
     }
 
     #[test]
@@ -769,8 +769,8 @@ mod tests {
         let (reg, _a, _c) = registry_with_counter();
         let ctx = reg.assemble_context("Do it", &["counter.add"]);
         let summary = summarize(&[ctx.as_tainted(), Tainted::user("user note".to_string())], "\n");
-        assert_eq!(summary.label, TrustLabel::Untrusted);
-        assert!(summary.value.contains("Add one to the counter."));
+        assert_eq!(summary.label(), TrustLabel::Untrusted);
+        assert!(summary.value().contains("Add one to the counter."));
     }
 
     #[test]

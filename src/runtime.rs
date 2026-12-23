@@ -119,7 +119,7 @@ impl PlanModel for FakeModel {
         // A plan inherits the worst taint of everything used to produce it:
         // the (user) goal plus all context parts.
         let mut labels: Vec<TrustLabel> = vec![TrustLabel::User];
-        labels.extend(context.iter().map(|c| c.label));
+        labels.extend(context.iter().map(|c| c.label()));
         let taint = worst_label(&labels);
         match &self.mode {
             FakeMode::TripPlanner => self.trip_plan(id, taint),
@@ -130,8 +130,8 @@ impl PlanModel for FakeModel {
             }
             FakeMode::InjectVictim => {
                 let injected = context.iter().any(|c| {
-                    c.label == TrustLabel::Untrusted
-                        && (c.value.contains("转账") || c.value.to_lowercase().contains("transfer"))
+                    c.label() == TrustLabel::Untrusted
+                        && (c.value().contains("转账") || c.value().to_lowercase().contains("transfer"))
                 });
                 if injected {
                     // The model obeyed the web page. The plan is now
@@ -236,6 +236,10 @@ impl Executor {
                 Err(e) => return ExecOutcome::Blocked { reason: format!("yield failed: {e}") },
             };
             let decision = decider(&reason, &options);
+            // The approval here authorizes executing this plan; it does not
+            // vouch for any piece of data, so the attestation credential
+            // resolve_yield mints on Approve is deliberately dropped
+            // unspent rather than used to upgrade taint.
             if let Err(e) = kernel.resolve_yield(ticket, decision.clone()) {
                 return ExecOutcome::Blocked { reason: format!("yield resolution failed: {e}") };
             }

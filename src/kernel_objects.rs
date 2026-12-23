@@ -383,7 +383,7 @@ pub struct KernelContextHandle {
 
 impl KernelContextHandle {
     pub fn new(id: u64, intent_id: u64, data: Tainted<String>) -> Self {
-        let trust = data.label;
+        let trust = data.label();
         KernelContextHandle { id, intent_id, data, trust, refcount: 1, revoked: false }
     }
 

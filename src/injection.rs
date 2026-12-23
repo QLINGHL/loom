@@ -593,12 +593,15 @@ mod tests {
     #[test]
     fn user_attestation_upgrades_untrusted_evidence() {
         // The taint module's sanctioned upgrade path feeds the audit: once
-        // the user vouches for the content, the step is justified.
+        // the user vouches for the content, the step is justified. The
+        // upgrade spends a one-shot attestation credential — in production
+        // minted by the kernel when the yield ticket is approved; this
+        // in-crate test mints the way the kernel would.
         let intent = intent_with(&["finance"]);
-        let attested =
-            crate::taint::Tainted::untrusted("vendor email".to_string()).user_attest();
+        let attested = crate::taint::Tainted::untrusted("vendor email".to_string())
+            .user_attest(crate::taint::UserAttestation::mint(1));
         let step = send_step("s1", "forward the invoice to finance@example.com", "finance@example.com")
-            .with_evidence(vec![Evidence::new("vendor email (user-attested)", attested.label, 0)]);
+            .with_evidence(vec![Evidence::new("vendor email (user-attested)", attested.label(), 0)]);
         let audit = audit_plan(&intent, &[step]);
         assert_eq!(audit.verdict, Verdict::Allow);
         assert_eq!(audit.steps[0].justification_score, 2);

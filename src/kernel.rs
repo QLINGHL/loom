@@ -47,7 +47,7 @@ use crate::safety::{CollisionEvent, PhysicalAction, ResetAuthority, SafetyError,
 pub use crate::schedulers::{AgentGroup, Quotas};
 use crate::schedulers::{QuotaError, TrustScheduler};
 use crate::speculation::{barrier_for, Barrier, StepProfile};
-use crate::taint::Tainted;
+use crate::taint::{Tainted, UserAttestation};
 use crate::tools::{Tool, ToolError, ToolRegistry};
 use crate::trace::DecisionTrace;
 use crate::transactions::{
@@ -242,6 +242,10 @@ pub enum KernelError {
     UnknownTask { id: u64 },
     UnknownContext { id: u64 },
     UnknownYield { id: u64 },
+    /// A yield ticket resolves exactly once. Re-resolving is refused so a
+    /// single approval cannot be replayed to mint further
+    /// [`UserAttestation`] credentials (or flipped after the fact).
+    YieldAlreadyResolved { id: u64 },
     PreconditionFailed { name: String },
 }
 
@@ -268,6 +272,9 @@ impl std::fmt::Display for KernelError {
             KernelError::UnknownTask { id } => write!(f, "unknown task {id}"),
             KernelError::UnknownContext { id } => write!(f, "unknown context handle {id}"),
             KernelError::UnknownYield { id } => write!(f, "unknown yield ticket {id}"),
+            KernelError::YieldAlreadyResolved { id } => {
+                write!(f, "yield ticket {id} already resolved; a ticket resolves once")
+            }
             KernelError::PreconditionFailed { name } => write!(f, "precondition failed: {name}"),
         }
     }
@@ -544,7 +551,7 @@ impl Kernel {
         }
         let id = self.next_ctx;
         self.next_ctx += 1;
-        let label = data.label;
+        let label = data.label();
         self.contexts.insert(
             id,
             ContextHandle { id, task, data, refcount: 1, revoked: false },
@@ -1424,16 +1431,32 @@ impl Kernel {
         Ok(id)
     }
 
-    pub fn resolve_yield(&mut self, id: u64, decision: Decision) -> Result<(), KernelError> {
+    /// Resolve a yield ticket with the human's decision. A ticket resolves
+    /// exactly once: re-resolving is refused, so one approval cannot be
+    /// replayed. On `Approve` this mints the one-shot [`UserAttestation`]
+    /// credential the approval stands for — the only way untrusted data
+    /// the user vouched for may be upgraded to user provenance
+    /// ([`Tainted::user_attest`]); `Deny`/`Choose` mint nothing.
+    pub fn resolve_yield(
+        &mut self,
+        id: u64,
+        decision: Decision,
+    ) -> Result<Option<UserAttestation>, KernelError> {
         let ticket = self.yields.get_mut(&id).ok_or(KernelError::UnknownYield { id })?;
+        if ticket.resolved.is_some() {
+            return Err(KernelError::YieldAlreadyResolved { id });
+        }
         ticket.resolved = Some(decision.clone());
         let agent = ticket.agent.clone();
-        if decision == Decision::Approve {
+        let attestation = if decision == Decision::Approve {
             // An approving human is trust evidence (progressive grants).
             self.trust.record_confirmation(&agent);
-        }
+            Some(UserAttestation::mint(id))
+        } else {
+            None
+        };
         self.log(&agent.clone(), LedgerKind::YieldResolved, None, None, None, None, format!("yield {id} resolved: {decision:?}"));
-        Ok(())
+        Ok(attestation)
     }
 
     pub fn yield_ticket(&self, id: u64) -> Option<&YieldTicket> {
@@ -2219,7 +2242,7 @@ mod tests {
         let (mut k, _c) = setup();
         let task = k.intent_submit("agent", "g", vec![], Quotas::generous());
         let h = k.ctx_attach(task, Tainted::untrusted("web page text".to_string())).unwrap();
-        assert_eq!(k.ctx_read(h).unwrap().label, TrustLabel::Untrusted);
+        assert_eq!(k.ctx_read(h).unwrap().label(), TrustLabel::Untrusted);
         k.ctx_revoke(h).unwrap();
         assert!(k.ctx_read(h).is_none());
         assert!(matches!(k.ctx_attach(999, Tainted::user("x".into())), Err(KernelError::UnknownTask { .. })));
@@ -2236,6 +2259,40 @@ mod tests {
         assert_eq!(k.trust_level("agent"), 0);
         k.resolve_yield(y1, Decision::Approve).unwrap();
         assert!(k.trust_level("agent") > 0 || k.yield_ticket(y1).unwrap().resolved == Some(Decision::Approve));
+    }
+
+    #[test]
+    fn yield_approval_mints_one_shot_attestation_and_ticket_resolves_once() {
+        let (mut k, _c) = setup();
+        k.intent_submit("agent", "g", vec![], Quotas::generous());
+        // Approve mints exactly one attestation, spendable on one value.
+        let y1 = k.yield_request("agent", "vouch for this page?", vec!["yes".into(), "no".into()], 1).unwrap();
+        let attestation = k.resolve_yield(y1, Decision::Approve).unwrap()
+            .expect("approval mints an attestation");
+        assert_eq!(attestation.yield_id(), y1);
+        let vouched = Tainted::untrusted("vendor page".to_string()).user_attest(attestation);
+        assert_eq!(vouched.label(), TrustLabel::User);
+        // The same ticket cannot be re-resolved to mint a second
+        // credential (or flipped to a denial after the fact).
+        assert!(matches!(
+            k.resolve_yield(y1, Decision::Approve),
+            Err(KernelError::YieldAlreadyResolved { id }) if id == y1
+        ));
+        assert!(matches!(
+            k.resolve_yield(y1, Decision::Deny),
+            Err(KernelError::YieldAlreadyResolved { .. })
+        ));
+        assert_eq!(k.yield_ticket(y1).unwrap().resolved, Some(Decision::Approve));
+        // Deny and Choose mint nothing.
+        let y2 = k.yield_request("agent", "vouch?", vec!["yes".into(), "no".into()], 1).unwrap();
+        assert!(k.resolve_yield(y2, Decision::Deny).unwrap().is_none());
+        let y3 = k.yield_request("agent", "pick", vec!["a".into(), "b".into()], 0).unwrap();
+        assert!(k.resolve_yield(y3, Decision::Choose(0)).unwrap().is_none());
+        // Unknown tickets still error as before.
+        assert!(matches!(
+            k.resolve_yield(999, Decision::Approve),
+            Err(KernelError::UnknownYield { id: 999 })
+        ));
     }
 
     #[test]
