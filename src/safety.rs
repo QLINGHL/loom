@@ -9,7 +9,13 @@
 //! * **Latching e-stop.** [`SafetyMonitor::trigger_estop`] latches the
 //!   monitor; while latched, no physical action is dispatched. A latched
 //!   monitor only ever unlatches through an explicit human reset — the
-//!   model, a timer, or any automatic recovery cannot reset it.
+//!   model, a timer, or any automatic recovery cannot reset it. That is
+//!   enforced by construction, not by a label the caller picks:
+//!   [`ResetAuthority::Human`] carries a one-shot [`HumanReset`]
+//!   credential with private fields, minted only inside the crate (the
+//!   kernel's operator channel) and consumed by the reset, so code
+//!   outside the TCB cannot forge a human reset or reuse one. A blank
+//!   operator name is refused — resets are never anonymous.
 //! * **Held, never auto-run.** Actions submitted while latched are parked
 //!   in a held queue. Resetting the e-stop does *not* release them: each
 //!   held action needs an explicit re-dispatch
@@ -18,6 +24,15 @@
 //! * **Collision auto-latches.** A collision sensor event whose severity
 //!   meets the threshold triggers the e-stop the same way a manual trigger
 //!   does — no model call, no queue, no confirmation dialog in between.
+//!   The threshold cannot be configured away: a non-finite or negative
+//!   threshold falls back to 0.0 (any contact latches), and a non-finite
+//!   severity reading (NaN/±∞ — a sensor fault, not a measurement)
+//!   latches fail-safe whatever the threshold.
+//! * **Held ids are unique.** While latched, submitting an action whose
+//!   id is already held is refused ([`SubmitOutcome::DuplicateHeldId`])
+//!   instead of parking a second copy: re-dispatch and drop address
+//!   exactly one action, and no duplicate motion can sneak out after a
+//!   reset.
 //! * **Auditable.** Every trigger and every reset is recorded in the
 //!   decision trace ([`crate::trace::DecisionTrace`],
 //!   [`crate::trace::DecisionKind::Safety`]) so the safety history is
@@ -67,15 +82,42 @@ impl PhysicalAction {
     }
 }
 
+/// Proof that a human operator explicitly asked to reset the e-stop,
+/// e.g. pressing the reset button after inspecting the scene. Minted
+/// only inside the crate — in practice by the kernel's operator channel
+/// ([`crate::kernel::Kernel::estop_reset`]) — and consumed by
+/// [`SafetyMonitor::reset_estop`]. Not `Clone`: one press, one reset.
+/// Code outside the crate (the model side, tool implementations) cannot
+/// construct one, so it cannot dress a model/timer/automatic reset up
+/// as a human one. As with the taint credentials, the crate boundary is
+/// the TCB boundary in this prototype.
+#[derive(Debug)]
+pub struct HumanReset {
+    operator: String,
+}
+
+impl HumanReset {
+    /// Minting is crate-private: only the operator channel inside the
+    /// TCB may create one, on an actual human reset request.
+    pub(crate) fn mint(operator: impl Into<String>) -> Self {
+        HumanReset { operator: operator.into() }
+    }
+
+    /// Who asked for the reset, for audit. A blank name is refused by
+    /// [`SafetyMonitor::reset_estop`]: resets are never anonymous.
+    pub fn operator(&self) -> &str {
+        &self.operator
+    }
+}
+
 /// Who is asking to reset a latched e-stop. Only [`ResetAuthority::Human`]
-/// is accepted; everything else is refused by construction — the model
-/// cannot clear its own safety interlock, and no timer or auto-recovery
-/// may either.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// — carrying a [`HumanReset`] credential the caller cannot forge — is
+/// accepted; everything else is refused. The model cannot clear its own
+/// safety interlock, and no timer or auto-recovery may either.
+#[derive(Debug)]
 pub enum ResetAuthority {
-    /// An explicit human operator reset, e.g. pressing the reset button
-    /// after inspecting the scene.
-    Human { operator: String },
+    /// An explicit human operator reset, proven by credential.
+    Human(HumanReset),
     /// The model asking for a reset (refused).
     Model,
     /// A timer / watchdog expiry asking for a reset (refused).
@@ -87,7 +129,7 @@ pub enum ResetAuthority {
 impl ResetAuthority {
     fn label(&self) -> &'static str {
         match self {
-            ResetAuthority::Human { .. } => "human",
+            ResetAuthority::Human(_) => "human",
             ResetAuthority::Model => "model",
             ResetAuthority::Timer => "timer",
             ResetAuthority::Automatic => "automatic",
@@ -125,6 +167,11 @@ pub enum SubmitOutcome {
     /// E-stop latched: the action was parked in the held queue and was
     /// *not* dispatched. It stays held until explicitly re-dispatched.
     HeldByEStop { action_id: u64 },
+    /// E-stop latched and an action with this id is already held: the
+    /// duplicate was *not* parked. Held ids are unique, so re-dispatch
+    /// and drop always address exactly one action and a reset can never
+    /// release the same motion twice.
+    DuplicateHeldId { action_id: u64 },
 }
 
 impl SubmitOutcome {
@@ -132,7 +179,8 @@ impl SubmitOutcome {
         match self {
             SubmitOutcome::Dispatched { action_id }
             | SubmitOutcome::StagedForCoolingOff { action_id }
-            | SubmitOutcome::HeldByEStop { action_id } => action_id,
+            | SubmitOutcome::HeldByEStop { action_id }
+            | SubmitOutcome::DuplicateHeldId { action_id } => action_id,
         }
     }
 }
@@ -144,6 +192,9 @@ pub enum SafetyError {
     NotLatched,
     /// A non-human reset was attempted. The monitor stays latched.
     ResetForbidden { attempted_by: &'static str },
+    /// A human reset carried a blank operator name. Resets are never
+    /// anonymous; the monitor stays latched.
+    EmptyOperator,
 }
 
 impl std::fmt::Display for SafetyError {
@@ -153,6 +204,10 @@ impl std::fmt::Display for SafetyError {
             SafetyError::ResetForbidden { attempted_by } => write!(
                 f,
                 "e-stop reset refused: only an explicit human reset may clear it (attempted by {attempted_by})"
+            ),
+            SafetyError::EmptyOperator => write!(
+                f,
+                "e-stop reset refused: operator name is blank; resets are never anonymous"
             ),
         }
     }
@@ -183,8 +238,12 @@ impl SafetyMonitor {
 
     /// Set the collision severity threshold (default 0.0). Events below
     /// the threshold are ignored; events at or above it latch the e-stop.
+    /// The threshold cannot be configured away: a non-finite (NaN/±∞) or
+    /// negative value falls back to 0.0 — any reported contact latches —
+    /// rather than silently disabling collision protection.
     pub fn with_collision_threshold(mut self, threshold: f64) -> Self {
-        self.collision_threshold = threshold;
+        self.collision_threshold =
+            if threshold.is_finite() && threshold >= 0.0 { threshold } else { 0.0 };
         self
     }
 
@@ -225,6 +284,9 @@ impl SafetyMonitor {
     ///
     /// * Latched → the action is parked in the held queue and
     ///   [`SubmitOutcome::HeldByEStop`] is returned. Nothing is dispatched.
+    ///   If an action with the same id is already held, the duplicate is
+    ///   refused with [`SubmitOutcome::DuplicateHeldId`] and not parked:
+    ///   held ids are unique.
     /// * Clear + reversible/windowed → [`SubmitOutcome::Dispatched`].
     /// * Clear + irreversible → [`SubmitOutcome::StagedForCoolingOff`]:
     ///   the caller must stage it via `TxnManager::stage_irreversible`
@@ -233,6 +295,9 @@ impl SafetyMonitor {
     pub fn submit(&mut self, action: PhysicalAction) -> SubmitOutcome {
         if self.latched {
             let id = action.id;
+            if self.held.iter().any(|a| a.id == id) {
+                return SubmitOutcome::DuplicateHeldId { action_id: id };
+            }
             self.held.push(action);
             return SubmitOutcome::HeldByEStop { action_id: id };
         }
@@ -314,15 +379,17 @@ impl SafetyMonitor {
     /// Handle a collision sensor event. Events at or above the threshold
     /// auto-trigger the e-stop (same latching semantics as
     /// [`SafetyMonitor::trigger_estop`]); below-threshold events are
-    /// ignored. Returns `true` only if this event newly latched the
-    /// monitor.
+    /// ignored. A non-finite severity (NaN/±∞) is a sensor fault, not a
+    /// measurement: it latches fail-safe whatever the threshold, instead
+    /// of depending on how a NaN comparison happens to fall out.
+    /// Returns `true` only if this event newly latched the monitor.
     pub fn on_collision(
         &mut self,
         event: CollisionEvent,
         at_ms: u64,
         trace: &mut DecisionTrace,
     ) -> bool {
-        if event.severity < self.collision_threshold {
+        if event.severity.is_finite() && event.severity < self.collision_threshold {
             return false;
         }
         self.trigger_estop(
@@ -332,11 +399,14 @@ impl SafetyMonitor {
         )
     }
 
-    /// Reset a latched e-stop. Only an explicit human reset is accepted;
-    /// model, timer and automatic resets are refused and the monitor stays
-    /// latched. Resetting does not release held actions — they stay held
-    /// until explicitly re-dispatched via [`SafetyMonitor::dispatch_held`].
-    /// The reset is recorded in the decision trace.
+    /// Reset a latched e-stop. Only an explicit human reset — proven by
+    /// a [`HumanReset`] credential the caller cannot forge, consumed by
+    /// this call — is accepted; model, timer and automatic resets are
+    /// refused and the monitor stays latched, as does a human reset with
+    /// a blank operator name (resets are never anonymous). Resetting
+    /// does not release held actions — they stay held until explicitly
+    /// re-dispatched via [`SafetyMonitor::dispatch_held`]. The reset is
+    /// recorded in the decision trace.
     pub fn reset_estop(
         &mut self,
         authority: ResetAuthority,
@@ -346,9 +416,13 @@ impl SafetyMonitor {
         if !self.latched {
             return Err(SafetyError::NotLatched);
         }
-        let ResetAuthority::Human { operator } = authority else {
+        let ResetAuthority::Human(credential) = authority else {
             return Err(SafetyError::ResetForbidden { attempted_by: authority.label() });
         };
+        let operator = credential.operator().trim().to_string();
+        if operator.is_empty() {
+            return Err(SafetyError::EmptyOperator);
+        }
         self.latched = false;
         self.latched_reason = None;
         self.latched_since_ms = None;
@@ -410,7 +484,7 @@ mod tests {
     }
 
     fn human() -> ResetAuthority {
-        ResetAuthority::Human { operator: "op-1".into() }
+        ResetAuthority::Human(HumanReset::mint("op-1"))
     }
 
     #[test]
@@ -584,6 +658,90 @@ mod tests {
     }
 
     #[test]
+    fn blank_operator_reset_is_refused_and_stays_latched() {
+        let mut trace = DecisionTrace::new();
+        let mut m = SafetyMonitor::new();
+        m.trigger_estop("bump", 100, &mut trace);
+        for name in ["", "   ", "\t\n"] {
+            let err = m
+                .reset_estop(ResetAuthority::Human(HumanReset::mint(name)), 200, &mut trace)
+                .unwrap_err();
+            assert_eq!(err, SafetyError::EmptyOperator);
+            assert!(m.is_latched(), "anonymous reset must not clear the latch");
+        }
+        assert_eq!(m.reset_count(), 0);
+        assert_eq!(trace.len(), 1, "refused resets leave no audit entry");
+        // A named operator still resets; surrounding whitespace is
+        // trimmed from the audit record.
+        m.reset_estop(ResetAuthority::Human(HumanReset::mint("  op-1  ")), 300, &mut trace)
+            .unwrap();
+        assert!(!m.is_latched());
+        assert!(trace.point(1).unwrap().summary.ends_with("operator op-1"));
+    }
+
+    #[test]
+    fn collision_threshold_cannot_be_configured_away() {
+        // Infinity would have disabled collision latching entirely,
+        // NaN made every comparison false, a negative threshold is
+        // nonsense: all fall back to 0.0 (any contact latches).
+        for bad in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY, -1.0] {
+            let mut trace = DecisionTrace::new();
+            let mut m = SafetyMonitor::new().with_collision_threshold(bad);
+            assert!(
+                m.on_collision(CollisionEvent::new("bumper", 0.1), 100, &mut trace),
+                "threshold {bad} must not disable collision latching"
+            );
+            assert!(m.is_latched());
+        }
+    }
+
+    #[test]
+    fn non_finite_severity_latches_fail_safe() {
+        // A NaN/±∞ reading is a sensor fault, not a measurement: it
+        // latches whatever the threshold, by explicit rule rather than
+        // by NaN-comparison accident.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut trace = DecisionTrace::new();
+            let mut m = SafetyMonitor::new().with_collision_threshold(100.0);
+            assert!(
+                m.on_collision(CollisionEvent::new("bumper", bad), 100, &mut trace),
+                "severity {bad} must latch fail-safe"
+            );
+            assert!(m.is_latched());
+            assert_eq!(m.submit(grip(1)), SubmitOutcome::HeldByEStop { action_id: 1 });
+        }
+        // A finite below-threshold reading is still ignored.
+        let mut trace = DecisionTrace::new();
+        let mut m = SafetyMonitor::new().with_collision_threshold(100.0);
+        assert!(!m.on_collision(CollisionEvent::new("bumper", 1.0), 100, &mut trace));
+        assert!(!m.is_latched());
+    }
+
+    #[test]
+    fn duplicate_held_id_is_refused_not_parked_twice() {
+        let mut trace = DecisionTrace::new();
+        let mut m = SafetyMonitor::new();
+        m.trigger_estop("bump", 100, &mut trace);
+        assert_eq!(m.submit(grip(1)), SubmitOutcome::HeldByEStop { action_id: 1 });
+        // Same id again: refused, not parked as a second copy that a
+        // reset could release as a duplicate motion.
+        assert_eq!(
+            m.submit(PhysicalAction::new(1, "different motion", Compensability::Full)),
+            SubmitOutcome::DuplicateHeldId { action_id: 1 }
+        );
+        assert_eq!(m.held_count(), 1);
+        assert_eq!(m.held_actions()[0].description, "close gripper 1", "first action stands");
+        // Re-dispatch releases exactly the one held action.
+        m.reset_estop(human(), 200, &mut trace).unwrap();
+        assert_eq!(m.dispatch_held(1), Some(SubmitOutcome::Dispatched { action_id: 1 }));
+        assert_eq!(m.dispatch_held(1), None, "no second copy to dispatch");
+        // Once released, the id may be held again on a later latch.
+        m.trigger_estop("again", 300, &mut trace);
+        assert_eq!(m.submit(grip(1)), SubmitOutcome::HeldByEStop { action_id: 1 });
+        assert_eq!(m.held_count(), 1);
+    }
+
+    #[test]
     fn error_messages_are_human_readable() {
         assert_eq!(
             SafetyError::NotLatched.to_string(),
@@ -592,5 +750,6 @@ mod tests {
         assert!(SafetyError::ResetForbidden { attempted_by: "model" }
             .to_string()
             .contains("only an explicit human reset"));
+        assert!(SafetyError::EmptyOperator.to_string().contains("never anonymous"));
     }
 }

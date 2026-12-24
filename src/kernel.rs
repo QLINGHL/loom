@@ -43,7 +43,9 @@ use crate::capabilities::{
 };
 use crate::crypto::sha256_hex;
 use crate::memory::{Memory, MemoryError, Provenance, Recall};
-use crate::safety::{CollisionEvent, PhysicalAction, ResetAuthority, SafetyError, SafetyMonitor};
+use crate::safety::{
+    CollisionEvent, HumanReset, PhysicalAction, ResetAuthority, SafetyError, SafetyMonitor,
+};
 pub use crate::schedulers::{AgentGroup, Quotas};
 use crate::schedulers::{QuotaError, TrustScheduler};
 use crate::speculation::{barrier_for, Barrier, StepProfile};
@@ -798,14 +800,18 @@ impl Kernel {
         self.safety.on_collision(event, now, &mut self.trace)
     }
 
-    /// Reset a latched e-stop. Only an explicit human reset is accepted
-    /// — the operator name is the audit record of who cleared it. The
-    /// reset is recorded in the decision trace. Held actions stay held;
-    /// they need an explicit [`Kernel::redispatch_held`] each.
+    /// Reset a latched e-stop. This is the operator channel: calling it
+    /// *is* the explicit human reset, so it mints the one-shot
+    /// [`HumanReset`] credential the safety monitor requires — code
+    /// outside the crate cannot forge one, and a blank operator name is
+    /// refused (resets are never anonymous). The operator name is the
+    /// audit record of who cleared it; the reset is recorded in the
+    /// decision trace. Held actions stay held; they need an explicit
+    /// [`Kernel::redispatch_held`] each.
     pub fn estop_reset(&mut self, operator: &str) -> Result<(), SafetyError> {
         let now = self.clock.now_ms();
         self.safety.reset_estop(
-            ResetAuthority::Human { operator: operator.to_string() },
+            ResetAuthority::Human(HumanReset::mint(operator)),
             now,
             &mut self.trace,
         )
@@ -2469,6 +2475,19 @@ mod tests {
         let (mut k, _c) = setup();
         assert!(matches!(k.estop_reset("op-1"), Err(SafetyError::NotLatched)));
         assert_eq!(k.decision_trace().len(), 0, "failed reset leaves no audit entry");
+    }
+
+    #[test]
+    fn blank_operator_reset_is_refused_at_kernel_level() {
+        let (mut k, _c) = setup();
+        k.estop_trigger("bump");
+        for name in ["", "   "] {
+            assert!(matches!(k.estop_reset(name), Err(SafetyError::EmptyOperator)));
+            assert!(k.safety().is_latched(), "anonymous reset must not clear the latch");
+        }
+        assert_eq!(k.decision_trace().len(), 1, "only the trigger is audited");
+        k.estop_reset("op-1").unwrap();
+        assert!(!k.safety().is_latched());
     }
 
     #[test]
