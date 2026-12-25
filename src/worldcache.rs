@@ -16,6 +16,16 @@
 //! external change hits an M entry, that is a *conflict*: the cache never
 //! auto-merges reality — it records the conflict and the caller escalates
 //! to a human `yield`.
+//!
+//! Hardening invariants (ch. 11, 2026-12-25): a Strong read retains
+//! nothing — not via `read`, not via `revalidate` — and evicts any weaker
+//! entry for the key, so a balance fetched under Strong can never be
+//! served later under a weaker level; a pending conflict is sticky —
+//! further external changes only refresh its remote side, and neither a
+//! refetch, a `store`, nor a new local write may clobber it before the
+//! human resolves it; a pending local write (M) outranks TTL expiry; an
+//! entry timestamped in the future (clock moved backwards) is never
+//! served as fresh.
 
 use crate::typesys::Consistency;
 use crate::Value;
@@ -88,18 +98,46 @@ impl WorldCache {
         &self.conflicts
     }
 
+    fn has_conflict(&self, key: &str) -> bool {
+        self.conflicts.iter().any(|(k, _, _)| k == key)
+    }
+
+    fn next_version(&self, key: &str) -> u64 {
+        self.entries.get(key).map(|e| e.version.saturating_add(1)).unwrap_or(1)
+    }
+
+    /// Fetch from the world. `retain` is false for Strong reads: the
+    /// value is returned but never cached, and any weaker entry for the
+    /// key is evicted so it cannot be served stale later — unless that
+    /// entry is a pending local write or a pending conflict, which a
+    /// read must never destroy. A refetch likewise never stores over a
+    /// pending conflict: the fresh value is returned for display, but
+    /// the conflict record stays until the human resolves it.
     fn refetch(
         &mut self,
         key: &str,
         now_ms: u64,
         fetcher: &mut dyn FnMut(&str) -> Value,
+        retain: bool,
     ) -> ReadOutcome {
         let value = fetcher(key);
-        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
-        self.entries.insert(
-            key.to_string(),
-            CacheEntry { value: value.clone(), state: CacheState::E, version, fetched_ms: now_ms },
-        );
+        if retain && !self.has_conflict(key) {
+            let version = self.next_version(key);
+            self.entries.insert(
+                key.to_string(),
+                CacheEntry {
+                    value: value.clone(),
+                    state: CacheState::E,
+                    version,
+                    fetched_ms: now_ms,
+                },
+            );
+        } else if !retain
+            && !self.has_conflict(key)
+            && !matches!(self.entries.get(key), Some(e) if e.state == CacheState::M)
+        {
+            self.entries.remove(key);
+        }
         ReadOutcome { value, source: ReadSource::Refetch, state: CacheState::E, stale_risk: false }
     }
 
@@ -134,8 +172,14 @@ impl WorldCache {
                 if entry.state == CacheState::I { None } else { Some(self.hit(entry)) }
             }
             Consistency::Eventual { ttl_ms } => {
-                if entry.state != CacheState::I
-                    && now_ms.saturating_sub(entry.fetched_ms) < ttl_ms
+                // M is our own unacknowledged write: read-your-writes
+                // outranks TTL expiry. Otherwise the entry must be
+                // inside its TTL, and a future `fetched_ms` (clock moved
+                // backwards) is never fresh.
+                if entry.state == CacheState::M
+                    || (entry.state != CacheState::I
+                        && now_ms >= entry.fetched_ms
+                        && now_ms - entry.fetched_ms < ttl_ms)
                 {
                     Some(self.hit(entry))
                 } else {
@@ -163,12 +207,15 @@ impl WorldCache {
         if matches!(consistency, Consistency::Strong) {
             return;
         }
+        if self.has_conflict(key) {
+            return;
+        }
         if let Some(e) = self.entries.get(key) {
             if e.state == CacheState::M {
                 return;
             }
         }
-        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+        let version = self.next_version(key);
         self.entries.insert(
             key.to_string(),
             CacheEntry { value, state: CacheState::E, version, fetched_ms: now_ms },
@@ -184,23 +231,37 @@ impl WorldCache {
         now_ms: u64,
         fetcher: &mut dyn FnMut(&str) -> Value,
     ) -> ReadOutcome {
+        // A pending local write is served under every non-Strong level,
+        // TTL or not: refetching over it would silently drop our write.
+        if !matches!(consistency, Consistency::Strong) {
+            if let Some(e) = self.entries.get(key) {
+                if e.state == CacheState::M {
+                    return self.hit(e);
+                }
+            }
+        }
         match consistency {
-            // Payments & balances: caching is forbidden, always re-read.
-            Consistency::Strong => self.refetch(key, now_ms, fetcher),
+            // Payments & balances: caching is forbidden, always re-read,
+            // and retain nothing.
+            Consistency::Strong => self.refetch(key, now_ms, fetcher, false),
             Consistency::BestEffort => match self.entries.get(key) {
                 Some(e) if e.state != CacheState::I => self.hit(e),
-                _ => self.refetch(key, now_ms, fetcher),
+                _ => self.refetch(key, now_ms, fetcher, true),
             },
             Consistency::Eventual { ttl_ms } => match self.entries.get(key) {
-                Some(e) if e.state != CacheState::I && now_ms.saturating_sub(e.fetched_ms) < ttl_ms => {
+                Some(e)
+                    if e.state != CacheState::I
+                        && now_ms >= e.fetched_ms
+                        && now_ms - e.fetched_ms < ttl_ms =>
+                {
                     self.hit(e)
                 }
-                _ => self.refetch(key, now_ms, fetcher),
+                _ => self.refetch(key, now_ms, fetcher, true),
             },
             Consistency::Causal => match self.entries.get(key) {
                 // M and E are safe; S is readable but flagged; I refetches.
                 Some(e) if e.state != CacheState::I => self.hit(e),
-                _ => self.refetch(key, now_ms, fetcher),
+                _ => self.refetch(key, now_ms, fetcher, true),
             },
         }
     }
@@ -210,20 +271,31 @@ impl WorldCache {
     pub fn revalidate(
         &mut self,
         key: &str,
+        consistency: Consistency,
         now_ms: u64,
         fetcher: &mut dyn FnMut(&str) -> Value,
     ) -> ReadOutcome {
-        self.refetch(key, now_ms, fetcher)
+        // The level still binds: revalidating a Strong key must not
+        // sneak its value into the cache through the back door.
+        let retain = !matches!(consistency, Consistency::Strong);
+        self.refetch(key, now_ms, fetcher, retain)
     }
 
     /// Record a local write: state M until the server acks. Reads under
     /// Causal consistency see this value (read-your-writes).
-    pub fn write_local(&mut self, key: &str, value: Value, now_ms: u64) {
-        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+    /// Returns false (changing nothing) while a conflict for the key is
+    /// pending: a new local write must not paper over a divergence the
+    /// human has not resolved yet, nor spawn a second conflict record.
+    pub fn write_local(&mut self, key: &str, value: Value, now_ms: u64) -> bool {
+        if self.has_conflict(key) {
+            return false;
+        }
+        let version = self.next_version(key);
         self.entries.insert(
             key.to_string(),
             CacheEntry { value, state: CacheState::M, version, fetched_ms: now_ms },
         );
+        true
     }
 
     /// Server acknowledged our write: M → E.
@@ -247,6 +319,20 @@ impl WorldCache {
     /// The world changed underneath us (push invalidation — the best of the
     /// three invalidation sources in doc ch. 11).
     pub fn external_change(&mut self, key: &str, remote: Value) -> ChangeOutcome {
+        // A conflict is already pending: the world moved again, so only
+        // the record's remote side is refreshed. Downgrading this to a
+        // plain invalidation would lose the newest remote value and let
+        // the human resolve against a stale one.
+        if let Some((_, local, recorded_remote)) =
+            self.conflicts.iter_mut().find(|(k, _, _)| k == key)
+        {
+            *recorded_remote = remote.clone();
+            let local = local.clone();
+            if let Some(e) = self.entries.get_mut(key) {
+                e.state = CacheState::I;
+            }
+            return ChangeOutcome::Conflict { local, remote };
+        }
         match self.entries.get(key) {
             None => ChangeOutcome::Uncached,
             Some(e) => match e.state {
@@ -272,7 +358,7 @@ impl WorldCache {
             let (_, local, remote) = self.conflicts.remove(pos);
             let (value, state) =
                 if keep_local { (local, CacheState::M) } else { (remote, CacheState::E) };
-            let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+            let version = self.next_version(key);
             self.entries.insert(
                 key.to_string(),
                 CacheEntry { value, state, version, fetched_ms: now_ms },
@@ -392,7 +478,7 @@ mod tests {
         let r = cache.read("doc", Consistency::Causal, 5, &mut fetcher_with("rev2"));
         assert_eq!(r.source, ReadSource::Cache);
         assert!(r.stale_risk);
-        let r2 = cache.revalidate("doc", 6, &mut fetcher_with("rev2"));
+        let r2 = cache.revalidate("doc", Consistency::Causal, 6, &mut fetcher_with("rev2"));
         assert_eq!(r2.state, CacheState::E);
         assert_eq!(r2.value, Value::text("rev2"));
     }
@@ -417,6 +503,10 @@ mod tests {
         assert_eq!(cache.cached("balance", Consistency::Strong, 2), None);
         let r = cache.read("balance", Consistency::Strong, 2, &mut fetcher_with("fresh"));
         assert_eq!(r.value, Value::text("fresh"));
+        // The Strong read also evicted the weaker entry: nothing about
+        // this key may be served from cache afterwards.
+        assert_eq!(cache.state_of("balance"), None);
+        assert_eq!(cache.cached("balance", Consistency::Eventual { ttl_ms: 600_000 }, 3), None);
     }
 
     #[test]
@@ -454,11 +544,87 @@ mod tests {
     #[test]
     fn versions_increase_on_refetch_and_write() {
         let mut cache = WorldCache::new();
-        cache.read("k", Consistency::Strong, 0, &mut fetcher_with("a"));
+        cache.read("k", Consistency::Causal, 0, &mut fetcher_with("a"));
         assert_eq!(cache.version_of("k"), Some(1));
-        cache.read("k", Consistency::Strong, 1, &mut fetcher_with("a"));
+        cache.external_change("k", Value::text("a2"));
+        cache.read("k", Consistency::Causal, 1, &mut fetcher_with("a2"));
         assert_eq!(cache.version_of("k"), Some(2));
         cache.write_local("k", Value::text("b"), 2);
         assert_eq!(cache.version_of("k"), Some(3));
+    }
+
+    #[test]
+    fn strong_read_and_revalidate_retain_nothing() {
+        let mut cache = WorldCache::new();
+        let r = cache.read("balance", Consistency::Strong, 0, &mut fetcher_with("100"));
+        assert_eq!(r.value, Value::text("100"));
+        assert_eq!(cache.state_of("balance"), None, "Strong value must not linger");
+        assert_eq!(cache.version_of("balance"), None);
+        let r2 = cache.revalidate("balance", Consistency::Strong, 1, &mut fetcher_with("101"));
+        assert_eq!(r2.value, Value::text("101"));
+        assert_eq!(cache.state_of("balance"), None, "revalidate is not a back door");
+        // A pending local write is not destroyed by a Strong read either.
+        cache.write_local("cal", Value::text("mine"), 2);
+        cache.read("cal", Consistency::Strong, 3, &mut fetcher_with("theirs"));
+        assert_eq!(cache.state_of("cal"), Some(CacheState::M));
+    }
+
+    #[test]
+    fn future_timestamped_entry_is_never_fresh() {
+        let mut cache = WorldCache::new();
+        let level = Consistency::Eventual { ttl_ms: 600_000 };
+        cache.store("weather", Value::text("sunny"), level, 1_000_000);
+        // Clock moved backwards: age would saturate to 0 and serve
+        // "fresh" until real time catches up plus a full TTL.
+        assert_eq!(cache.cached("weather", level, 500), None);
+        let r = cache.read("weather", level, 500, &mut fetcher_with("rainy"));
+        assert_eq!(r.source, ReadSource::Refetch);
+        assert_eq!(r.value, Value::text("rainy"));
+    }
+
+    #[test]
+    fn pending_write_outranks_eventual_ttl() {
+        let mut cache = WorldCache::new();
+        let level = Consistency::Eventual { ttl_ms: 1_000 };
+        cache.write_local("cal", Value::text("mine"), 0);
+        let hit = cache.cached("cal", level, 999_999).expect("M serves past TTL");
+        assert_eq!(hit.value, Value::text("mine"));
+        let r = cache.read("cal", level, 999_999, &mut fetcher_with("theirs"));
+        assert_eq!(r.source, ReadSource::Cache);
+        assert_eq!(r.value, Value::text("mine"), "refetch must not drop the pending write");
+        assert_eq!(cache.state_of("cal"), Some(CacheState::M));
+    }
+
+    #[test]
+    fn pending_conflict_is_sticky_until_resolved() {
+        let mut cache = WorldCache::new();
+        cache.read("meeting", Consistency::Causal, 0, &mut fetcher_with("10:00"));
+        assert!(cache.write_local("meeting", Value::text("11:00 (mine)"), 10));
+        cache.external_change("meeting", Value::text("12:00 (theirs)"));
+        // The world moves again before the human decides: the record's
+        // remote side refreshes, still exactly one conflict.
+        let outcome = cache.external_change("meeting", Value::text("13:00 (theirs)"));
+        assert_eq!(
+            outcome,
+            ChangeOutcome::Conflict {
+                local: Value::text("11:00 (mine)"),
+                remote: Value::text("13:00 (theirs)"),
+            }
+        );
+        assert_eq!(cache.conflicts().len(), 1);
+        // Neither a refetch, a store, nor a new local write may clobber it.
+        let r = cache.read("meeting", Consistency::Causal, 20, &mut fetcher_with("13:00 (theirs)"));
+        assert_eq!(r.source, ReadSource::Refetch);
+        assert_eq!(cache.state_of("meeting"), Some(CacheState::I));
+        cache.store("meeting", Value::text("sneaky"), Consistency::Causal, 21);
+        assert_eq!(cache.state_of("meeting"), Some(CacheState::I));
+        assert!(!cache.write_local("meeting", Value::text("14:00 (mine)"), 22));
+        assert_eq!(cache.conflicts().len(), 1);
+        // Resolving takes the newest remote, not the stale first one.
+        assert!(cache.resolve_conflict("meeting", false, 30));
+        let r2 = cache.read("meeting", Consistency::Causal, 31, &mut fetcher_with("x"));
+        assert_eq!(r2.value, Value::text("13:00 (theirs)"));
+        // And local writes are allowed again afterwards.
+        assert!(cache.write_local("meeting", Value::text("15:00 (mine)"), 32));
     }
 }
