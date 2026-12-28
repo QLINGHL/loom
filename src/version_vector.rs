@@ -45,6 +45,23 @@
 //! [`crate::delegation`] attestation is where that authentication plugs
 //! in); and resolved-version markers are kept forever, where a real
 //! system would prune them once every peer's vector dominates them.
+//!
+//! Authentication being out of scope does not make every entry
+//! believable. [`SyncStore::receive`] still enforces what can be
+//! checked locally: device ids, keys and writers are trim-normalized
+//! (a padded name is the same name, never a shadow replica or key);
+//! an entry must carry a non-empty causal history that actually
+//! includes its writer; and no entry may claim versions of *this*
+//! device beyond what this device has written — our own counter only
+//! advances by our own writes, so a remote entry ahead of it is
+//! claiming a future we never produced, and merging it would poison
+//! `knowledge` so every later legitimate update looks stale.
+//! Conflicts likewise stay fresh: any later local write or applied
+//! update refreshes the recorded local side (or drops the conflict
+//! when the new history causally includes the remote one), so
+//! resolving a conflict can never overwrite a newer local value with
+//! a stale snapshot, and resolving one of several conflicts for a
+//! key leaves the rest pending against the resulting entry.
 
 use crate::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -66,15 +83,23 @@ impl VersionVector {
     }
 
     /// Versions seen from `device` (0 if that device was never seen).
+    /// The name is trim-normalized: `" phone "` is `phone`, never a
+    /// second, shadow device.
     pub fn get(&self, device: &str) -> u64 {
-        self.counters.get(device).copied().unwrap_or(0)
+        self.counters.get(device.trim()).copied().unwrap_or(0)
     }
 
     /// Record one more version from `device` (our own write, or a
     /// version just accepted from that device). Returns the new count.
-    /// Saturating: a counter that somehow reached `u64::MAX` stays put
-    /// rather than wrapping to a version that looks older than all.
+    /// A blank device records nothing and returns 0 — there is no
+    /// anonymous replica. Saturating: a counter that somehow reached
+    /// `u64::MAX` stays put rather than wrapping to a version that
+    /// looks older than all.
     pub fn increment(&mut self, device: &str) -> u64 {
+        let device = device.trim();
+        if device.is_empty() {
+            return 0;
+        }
         let next = self.get(device).saturating_add(1);
         self.counters.insert(device.to_string(), next);
         next
@@ -82,12 +107,28 @@ impl VersionVector {
 
     /// Element-wise maximum: the union of what both vectors have seen.
     /// Idempotent and commutative — merging the same update twice, or
-    /// in either order, lands in the same state.
+    /// in either order, lands in the same state. Blank devices and
+    /// zero counters never enter the map, so equality stays canonical
+    /// (`{phone: 0}` is unconstructible, not a second spelling of
+    /// the empty vector).
     pub fn merge(&mut self, other: &VersionVector) {
         for (device, count) in &other.counters {
+            let device = device.trim();
+            if device.is_empty() || *count == 0 {
+                continue;
+            }
             let merged = self.get(device).max(*count);
-            self.counters.insert(device.clone(), merged);
+            self.counters.insert(device.to_string(), merged);
         }
+    }
+
+    /// Canonical form of a vector that arrived from elsewhere: names
+    /// trim-normalized (collisions keep the maximum), blank devices
+    /// and zero counters dropped.
+    fn normalized(&self) -> VersionVector {
+        let mut out = VersionVector::new();
+        out.merge(self);
+        out
     }
 
     /// A fresh vector holding the element-wise maximum of both.
@@ -217,6 +258,12 @@ pub enum SyncDecision {
     /// the remote entry is recorded in [`SyncStore::conflicts`] for a
     /// human decision. Never an auto-merge.
     Conflict { local: VersionedEntry, remote: VersionedEntry },
+    /// The entry is malformed or claims history it cannot have:
+    /// blank key/writer, an empty causal history, a writer absent
+    /// from its own vector, or versions of this device beyond what
+    /// this device has written. Nothing is stored and `knowledge`
+    /// does not move.
+    Rejected(&'static str),
 }
 
 /// A recorded sync conflict awaiting a human decision.
@@ -243,7 +290,14 @@ pub struct SyncStore {
 }
 
 impl SyncStore {
+    /// A store for one device. The id is trim-normalized; a blank id
+    /// is a configuration error (there is no anonymous replica whose
+    /// writes could be told apart from anyone else's), so it panics
+    /// at construction rather than minting unowned versions. Remote
+    /// input never panics — see [`SyncDecision::Rejected`].
     pub fn new(device_id: &str) -> Self {
+        let device_id = device_id.trim();
+        assert!(!device_id.is_empty(), "SyncStore device_id must be non-blank");
         SyncStore {
             device_id: device_id.to_string(),
             knowledge: VersionVector::new(),
@@ -269,7 +323,7 @@ impl SyncStore {
     }
 
     pub fn get(&self, key: &str) -> Option<&VersionedEntry> {
-        self.entries.get(key)
+        self.entries.get(key.trim())
     }
 
     /// Conflicts awaiting a human decision (see [`SyncStore::resolve`]).
@@ -278,8 +332,17 @@ impl SyncStore {
     }
 
     /// Local write: bumps our own counter and snapshots the resulting
-    /// vector onto the entry. Returns the stored entry.
-    pub fn write(&mut self, key: &str, value: Value) -> VersionedEntry {
+    /// vector onto the entry. Returns the stored entry, or `None`
+    /// when the write is refused: a blank key (no anonymous entry),
+    /// or our counter already at `u64::MAX`, where another write
+    /// would mint a version indistinguishable from the previous one.
+    /// A pending conflict for the key is refreshed against the new
+    /// entry, never silently resolved by the write.
+    pub fn write(&mut self, key: &str, value: Value) -> Option<VersionedEntry> {
+        let key = key.trim();
+        if key.is_empty() || self.knowledge.get(&self.device_id) == u64::MAX {
+            return None;
+        }
         self.knowledge.increment(&self.device_id);
         let entry = VersionedEntry {
             value,
@@ -287,12 +350,48 @@ impl SyncStore {
             writer: self.device_id.clone(),
         };
         self.entries.insert(key.to_string(), entry.clone());
-        entry
+        self.refresh_conflicts(key);
+        Some(entry)
     }
 
     /// Accept one entry from another device, decided by comparing its
-    /// vector against the local entry for the same key.
+    /// vector against the local entry for the same key. Malformed or
+    /// impossible entries are [`SyncDecision::Rejected`] before any
+    /// comparison: blank key/writer, empty causal history, a writer
+    /// absent from its own vector, or a claim on versions of this
+    /// device beyond what this device has written (merging that
+    /// claim would poison `knowledge` and make every later
+    /// legitimate update look stale).
     pub fn receive(&mut self, key: &str, remote: VersionedEntry) -> SyncDecision {
+        let key = key.trim();
+        if key.is_empty() {
+            return SyncDecision::Rejected("blank key");
+        }
+        let writer = remote.writer.trim().to_string();
+        if writer.is_empty() {
+            return SyncDecision::Rejected("blank writer");
+        }
+        let vector = remote.vector.normalized();
+        if vector.is_empty() {
+            return SyncDecision::Rejected("empty version vector");
+        }
+        if vector.get(&writer) == 0 {
+            return SyncDecision::Rejected("writer absent from its own vector");
+        }
+        if vector.get(&self.device_id) > self.knowledge.get(&self.device_id) {
+            return SyncDecision::Rejected("claims unseen versions of this device");
+        }
+        let remote = VersionedEntry { value: remote.value, vector, writer };
+        // Same history, different value is an anomaly, not a
+        // re-delivery: it conflicts even if a resolved marker covers
+        // the vector, so the marker cannot be used to smuggle a
+        // second value in under an already-decided history.
+        if let Some(local) = self.entries.get(key) {
+            if local.vector == remote.vector && local.value != remote.value {
+                let local = local.clone();
+                return self.record_conflict(key, local, remote);
+            }
+        }
         // A version already resolved for this key never conflicts twice.
         if self.resolved.iter().any(|(k, v)| {
             k == key && v.dominates_or_equal(&remote.vector)
@@ -304,13 +403,8 @@ impl SyncStore {
             Some(local) => {
                 let local = local.clone();
                 match local.vector.compare(&remote.vector) {
-                    VersionOrder::Equal => {
-                        if local.value == remote.value {
-                            SyncDecision::AlreadySeen
-                        } else {
-                            self.record_conflict(key, local, remote)
-                        }
-                    }
+                    // Equal history and (checked above) equal value.
+                    VersionOrder::Equal => SyncDecision::AlreadySeen,
                     // Local history includes the remote one: stale.
                     VersionOrder::Dominates => SyncDecision::AlreadySeen,
                     // Remote history includes the local one: fast-forward.
@@ -325,6 +419,7 @@ impl SyncStore {
     fn apply(&mut self, key: &str, remote: VersionedEntry) -> SyncDecision {
         self.knowledge.merge(&remote.vector);
         self.entries.insert(key.to_string(), remote);
+        self.refresh_conflicts(key);
         SyncDecision::Applied
     }
 
@@ -336,32 +431,79 @@ impl SyncStore {
     ) -> SyncDecision {
         let decision =
             SyncDecision::Conflict { local: local.clone(), remote: remote.clone() };
-        // Re-delivery before resolution re-reports the same conflict
-        // without duplicating the record.
+        // Re-delivery of the same remote version before resolution
+        // re-reports the same conflict without duplicating the
+        // record, even if the local side has since moved on. A
+        // different remote version for the same key is a second,
+        // separately recorded conflict.
         if !self.conflicts.iter().any(|c| {
-            c.key == key && c.local.vector == local.vector && c.remote.vector == remote.vector
+            c.key == key && c.remote.vector == remote.vector && c.remote.value == remote.value
         }) {
             self.conflicts.push(SyncConflict { key: key.to_string(), local, remote });
         }
         decision
     }
 
+    /// Bring recorded conflicts for `key` in line with the current
+    /// entry after it changed (local write, applied update, or a
+    /// resolution): a conflict whose remote history the current
+    /// entry already includes is superseded and dropped (marked
+    /// resolved, so its re-delivery is `AlreadySeen`); any other
+    /// conflict keeps waiting, with its local side refreshed to the
+    /// current entry so a later resolution decides against what is
+    /// actually stored, never a stale snapshot.
+    fn refresh_conflicts(&mut self, key: &str) {
+        let Some(current) = self.entries.get(key).cloned() else {
+            return;
+        };
+        let mut i = 0;
+        while i < self.conflicts.len() {
+            if self.conflicts[i].key != key {
+                i += 1;
+                continue;
+            }
+            // Strict domination, or the very same entry: an equal
+            // vector with a different value is an anomaly conflict
+            // and must stay for a human, not be swept away here.
+            let superseded = current.vector.dominates(&self.conflicts[i].remote.vector)
+                || (current.vector == self.conflicts[i].remote.vector
+                    && current.value == self.conflicts[i].remote.value);
+            if superseded {
+                let conflict = self.conflicts.remove(i);
+                self.knowledge.merge(&conflict.remote.vector);
+                self.resolved.push((key.to_string(), conflict.remote.vector));
+            } else {
+                self.conflicts[i].local = current.clone();
+                i += 1;
+            }
+        }
+    }
+
     /// Resolve a recorded conflict with the human's decision: keep the
     /// local entry (the remote version is still marked seen, so its
-    /// re-delivery is `AlreadySeen`) or take the remote entry. Returns
-    /// false when no conflict is recorded for `key`.
+    /// re-delivery is `AlreadySeen`) or take the remote entry.
+    /// Returns false when no conflict is recorded for `key`, or when
+    /// the stored entry no longer matches the conflict's local side
+    /// (the record is refreshed and the human decides again against
+    /// the current value — a stale snapshot never overwrites a
+    /// newer local write). Other conflicts for the same key stay
+    /// pending against the resulting entry.
     pub fn resolve(&mut self, key: &str, keep_local: bool) -> bool {
+        let key = key.trim();
         let Some(pos) = self.conflicts.iter().position(|c| c.key == key) else {
             return false;
         };
+        if self.entries.get(key) != Some(&self.conflicts[pos].local) {
+            self.refresh_conflicts(key);
+            return false;
+        }
         let conflict = self.conflicts.remove(pos);
         self.resolved.push((key.to_string(), conflict.remote.vector.clone()));
+        self.knowledge.merge(&conflict.remote.vector);
         if !keep_local {
-            self.knowledge.merge(&conflict.remote.vector);
             self.entries.insert(key.to_string(), conflict.remote);
-        } else {
-            self.knowledge.merge(&conflict.remote.vector);
         }
+        self.refresh_conflicts(key);
         true
     }
 
@@ -483,10 +625,10 @@ mod tests {
     #[test]
     fn local_write_bumps_only_our_counter_and_snapshots_it() {
         let mut store = SyncStore::new("phone");
-        let e1 = store.write("cal:event", Value::text("free"));
+        let e1 = store.write("cal:event", Value::text("free")).unwrap();
         assert_eq!(e1.writer, "phone");
         assert_eq!(e1.vector.get("phone"), 1);
-        let e2 = store.write("cal:event", Value::text("booked"));
+        let e2 = store.write("cal:event", Value::text("booked")).unwrap();
         assert_eq!(e2.vector.get("phone"), 2);
         assert_eq!(store.get("cal:event").unwrap().value, Value::text("booked"));
         assert!(store.has_seen("phone", 2));
@@ -496,7 +638,7 @@ mod tests {
     #[test]
     fn receive_new_key_applies_and_advances_knowledge() {
         let mut phone = SyncStore::new("phone");
-        let entry = phone.write("doc", Value::text("v1"));
+        let entry = phone.write("doc", Value::text("v1")).unwrap();
         let mut glasses = SyncStore::new("glasses");
         assert_eq!(glasses.receive("doc", entry), SyncDecision::Applied);
         assert_eq!(glasses.get("doc").unwrap().value, Value::text("v1"));
@@ -506,8 +648,8 @@ mod tests {
     #[test]
     fn stale_update_is_dropped_and_local_value_stands() {
         let mut phone = SyncStore::new("phone");
-        let v1 = phone.write("doc", Value::text("v1"));
-        let _v2 = phone.write("doc", Value::text("v2"));
+        let v1 = phone.write("doc", Value::text("v1")).unwrap();
+        let _v2 = phone.write("doc", Value::text("v2")).unwrap();
         let mut glasses = SyncStore::new("glasses");
         // Glasses first sees v2; a delayed v1 copy arriving afterwards
         // is dominated by the local entry and must not roll it back.
@@ -520,9 +662,9 @@ mod tests {
     fn dominating_update_fast_forwards() {
         let mut phone = SyncStore::new("phone");
         let mut glasses = SyncStore::new("glasses");
-        let v1 = phone.write("doc", Value::text("v1"));
+        let v1 = phone.write("doc", Value::text("v1")).unwrap();
         assert_eq!(glasses.receive("doc", v1), SyncDecision::Applied);
-        let v2 = phone.write("doc", Value::text("v2"));
+        let v2 = phone.write("doc", Value::text("v2")).unwrap();
         assert_eq!(glasses.receive("doc", v2), SyncDecision::Applied);
         assert_eq!(glasses.get("doc").unwrap().value, Value::text("v2"));
         assert!(glasses.has_seen("phone", 2));
@@ -534,8 +676,8 @@ mod tests {
         let mut glasses = SyncStore::new("glasses");
         // Both start from nothing and write the same key blind: neither
         // vector includes the other, so the histories are concurrent.
-        let _ = phone.write("doc", Value::text("phone-edit"));
-        let glasses_entry = glasses.write("doc", Value::text("glasses-edit"));
+        let _ = phone.write("doc", Value::text("phone-edit")).unwrap();
+        let glasses_entry = glasses.write("doc", Value::text("glasses-edit")).unwrap();
         let decision = phone.receive("doc", glasses_entry.clone());
         assert!(matches!(decision, SyncDecision::Conflict { .. }));
         assert_eq!(phone.get("doc").unwrap().value, Value::text("phone-edit"));
@@ -550,8 +692,8 @@ mod tests {
     fn resolve_keep_remote_replaces_and_keep_local_marks_seen() {
         let mut phone = SyncStore::new("phone");
         let mut glasses = SyncStore::new("glasses");
-        let _ = phone.write("doc", Value::text("phone-edit"));
-        let glasses_entry = glasses.write("doc", Value::text("glasses-edit"));
+        let _ = phone.write("doc", Value::text("phone-edit")).unwrap();
+        let glasses_entry = glasses.write("doc", Value::text("glasses-edit")).unwrap();
         phone.receive("doc", glasses_entry.clone());
         assert!(phone.resolve("doc", false));
         assert_eq!(phone.get("doc").unwrap().value, Value::text("glasses-edit"));
@@ -561,8 +703,8 @@ mod tests {
         // Second scenario: keep local, then re-delivery is already-seen.
         let mut phone2 = SyncStore::new("phone");
         let mut glasses2 = SyncStore::new("glasses");
-        let _ = phone2.write("doc", Value::text("phone-edit"));
-        let remote = glasses2.write("doc", Value::text("glasses-edit"));
+        let _ = phone2.write("doc", Value::text("phone-edit")).unwrap();
+        let remote = glasses2.write("doc", Value::text("glasses-edit")).unwrap();
         phone2.receive("doc", remote.clone());
         assert!(phone2.resolve("doc", true));
         assert_eq!(phone2.get("doc").unwrap().value, Value::text("phone-edit"));
@@ -573,8 +715,8 @@ mod tests {
     #[test]
     fn export_import_round_trip_syncs_two_stores() {
         let mut phone = SyncStore::new("phone");
-        phone.write("a", Value::int(1));
-        phone.write("b", Value::int(2));
+        phone.write("a", Value::int(1)).unwrap();
+        phone.write("b", Value::int(2)).unwrap();
         let mut glasses = SyncStore::new("glasses");
         let decisions = glasses.import(phone.export());
         assert!(decisions.iter().all(|(_, d)| *d == SyncDecision::Applied));
@@ -588,8 +730,8 @@ mod tests {
     #[test]
     fn entries_unseen_by_only_lists_what_the_peer_lacks() {
         let mut phone = SyncStore::new("phone");
-        phone.write("a", Value::int(1));
-        phone.write("b", Value::int(2));
+        phone.write("a", Value::int(1)).unwrap();
+        phone.write("b", Value::int(2)).unwrap();
         // Peer has seen phone's v1 (key a) but not v2 (key b): b's
         // vector is phone=2, which the peer's phone=1 does not include.
         let peer_vector = vec(&[("phone", 1)]);
@@ -598,5 +740,193 @@ mod tests {
         assert_eq!(unseen[0].0, "b");
         // A peer that has seen everything needs nothing.
         assert!(phone.entries_unseen_by(&vec(&[("phone", 2)])).is_empty());
+    }
+    #[test]
+    fn names_are_normalized_and_blank_names_record_nothing() {
+        let mut v = VersionVector::new();
+        assert_eq!(v.increment(" phone "), 1);
+        assert_eq!(v.increment("phone"), 2);
+        assert_eq!(v.get("  phone"), 2);
+        assert_eq!(v.increment("   "), 0);
+        assert_eq!(v.devices(), vec!["phone".to_string()]);
+        // A vector that arrived with padded/blank/zero counters
+        // canonicalizes: collisions keep the maximum.
+        let raw = VersionVector {
+            counters: BTreeMap::from([
+                (" phone ".to_string(), 2),
+                ("phone".to_string(), 3),
+                (" ".to_string(), 5),
+                ("glasses".to_string(), 0),
+            ]),
+        };
+        assert_eq!(raw.normalized(), vec(&[("phone", 3)]));
+
+        let mut store = SyncStore::new(" phone ");
+        assert_eq!(store.device_id(), "phone");
+        store.write(" doc ", Value::text("v1")).unwrap();
+        assert_eq!(store.get("doc").unwrap().value, Value::text("v1"));
+        assert_eq!(store.get(" doc ").unwrap().value, Value::text("v1"));
+        assert!(store.write("   ", Value::text("anon")).is_none());
+        assert_eq!(store.knowledge().get("phone"), 1, "blank write bumps nothing");
+    }
+
+    #[test]
+    #[should_panic(expected = "non-blank")]
+    fn blank_device_id_is_a_configuration_error() {
+        let _ = SyncStore::new("   ");
+    }
+
+    #[test]
+    fn entry_claiming_unseen_versions_of_this_device_is_rejected() {
+        let mut phone = SyncStore::new("phone");
+        phone.write("doc", Value::text("v1")).unwrap();
+        // Forged: claims phone is already at version 5. Merging it
+        // would poison knowledge and stale every real update.
+        let forged = VersionedEntry {
+            value: Value::text("forged"),
+            vector: vec(&[("glasses", 1), ("phone", 5)]),
+            writer: "glasses".to_string(),
+        };
+        assert!(matches!(phone.receive("doc", forged), SyncDecision::Rejected(_)));
+        assert_eq!(phone.get("doc").unwrap().value, Value::text("v1"));
+        assert_eq!(phone.knowledge().get("phone"), 1);
+        assert_eq!(phone.knowledge().get("glasses"), 0);
+        // A legitimate glasses entry that saw phone v1 still applies.
+        let legit = VersionedEntry {
+            value: Value::text("glasses-edit"),
+            vector: vec(&[("glasses", 1), ("phone", 1)]),
+            writer: " glasses ".to_string(),
+        };
+        assert_eq!(phone.receive(" doc ", legit), SyncDecision::Applied);
+        assert_eq!(phone.get("doc").unwrap().writer, "glasses");
+    }
+
+    #[test]
+    fn malformed_entries_are_rejected_without_touching_the_store() {
+        let mut phone = SyncStore::new("phone");
+        phone.write("doc", Value::text("v1")).unwrap();
+        let cases = [
+            // Blank writer.
+            VersionedEntry {
+                value: Value::text("x"),
+                vector: vec(&[("glasses", 1)]),
+                writer: "  ".to_string(),
+            },
+            // Writer absent from its own causal history.
+            VersionedEntry {
+                value: Value::text("x"),
+                vector: vec(&[("phone", 1)]),
+                writer: "glasses".to_string(),
+            },
+            // Empty causal history: a write always bumps its writer.
+            VersionedEntry {
+                value: Value::text("x"),
+                vector: VersionVector::new(),
+                writer: "glasses".to_string(),
+            },
+        ];
+        for entry in cases {
+            assert!(matches!(phone.receive("doc", entry), SyncDecision::Rejected(_)));
+        }
+        let ok = VersionedEntry {
+            value: Value::text("x"),
+            vector: vec(&[("glasses", 1)]),
+            writer: "glasses".to_string(),
+        };
+        assert!(matches!(phone.receive("  ", ok), SyncDecision::Rejected(_)));
+        assert_eq!(phone.get("doc").unwrap().value, Value::text("v1"));
+        assert_eq!(phone.knowledge().get("glasses"), 0);
+        assert!(phone.conflicts().is_empty());
+    }
+
+    #[test]
+    fn write_during_a_conflict_refreshes_the_local_side() {
+        let mut phone = SyncStore::new("phone");
+        let mut glasses = SyncStore::new("glasses");
+        phone.write("doc", Value::text("phone-edit")).unwrap();
+        let remote = glasses.write("doc", Value::text("glasses-edit")).unwrap();
+        assert!(matches!(phone.receive("doc", remote), SyncDecision::Conflict { .. }));
+        // A newer local write does not silently resolve the
+        // conflict, and the recorded local side moves with it.
+        phone.write("doc", Value::text("phone-edit-2")).unwrap();
+        assert_eq!(phone.conflicts().len(), 1);
+        assert_eq!(phone.conflicts()[0].local.value, Value::text("phone-edit-2"));
+        // Keeping local keeps the newer write, not the stale snapshot.
+        assert!(phone.resolve("doc", true));
+        assert_eq!(phone.get("doc").unwrap().value, Value::text("phone-edit-2"));
+    }
+
+    #[test]
+    fn update_including_both_histories_supersedes_a_pending_conflict() {
+        let mut phone = SyncStore::new("phone");
+        let mut glasses = SyncStore::new("glasses");
+        phone.write("doc", Value::text("phone-edit")).unwrap();
+        let remote = glasses.write("doc", Value::text("glasses-edit")).unwrap();
+        assert!(matches!(
+            phone.receive("doc", remote.clone()),
+            SyncDecision::Conflict { .. }
+        ));
+        // Glasses then sees phone's edit and writes again: the new
+        // history includes both sides, so the conflict is moot.
+        let merged = VersionedEntry {
+            value: Value::text("merged-edit"),
+            vector: vec(&[("glasses", 2), ("phone", 1)]),
+            writer: "glasses".to_string(),
+        };
+        assert_eq!(phone.receive("doc", merged), SyncDecision::Applied);
+        assert!(phone.conflicts().is_empty());
+        assert_eq!(phone.get("doc").unwrap().value, Value::text("merged-edit"));
+        // The superseded remote re-delivered is already seen.
+        assert_eq!(phone.receive("doc", remote), SyncDecision::AlreadySeen);
+    }
+
+    #[test]
+    fn resolving_one_conflict_leaves_the_rest_pending() {
+        let mut phone = SyncStore::new("phone");
+        phone.write("doc", Value::text("phone-edit")).unwrap();
+        for (device, value) in [("glasses", "glasses-edit"), ("car", "car-edit")] {
+            let mut other = SyncStore::new(device);
+            let entry = other.write("doc", Value::text(value)).unwrap();
+            assert!(matches!(phone.receive("doc", entry), SyncDecision::Conflict { .. }));
+        }
+        assert_eq!(phone.conflicts().len(), 2);
+        assert!(phone.resolve("doc", true));
+        assert_eq!(phone.conflicts().len(), 1);
+        assert_eq!(phone.conflicts()[0].remote.writer, "car");
+        assert_eq!(phone.conflicts()[0].local.value, Value::text("phone-edit"));
+        assert!(phone.resolve("doc", false));
+        assert_eq!(phone.get("doc").unwrap().value, Value::text("car-edit"));
+        assert!(phone.conflicts().is_empty());
+    }
+
+    #[test]
+    fn equal_vector_different_value_conflicts_even_after_resolution() {
+        let mut phone = SyncStore::new("phone");
+        let mut glasses = SyncStore::new("glasses");
+        phone.write("doc", Value::text("phone-edit")).unwrap();
+        let remote = glasses.write("doc", Value::text("glasses-edit")).unwrap();
+        phone.receive("doc", remote);
+        assert!(phone.resolve("doc", false));
+        // Same history as the resolved entry, different value: the
+        // resolved marker must not smuggle it in as already-seen.
+        let smuggled = VersionedEntry {
+            value: Value::text("smuggled"),
+            vector: vec(&[("glasses", 1)]),
+            writer: "glasses".to_string(),
+        };
+        assert!(matches!(phone.receive("doc", smuggled), SyncDecision::Conflict { .. }));
+        assert_eq!(phone.get("doc").unwrap().value, Value::text("glasses-edit"));
+        assert_eq!(phone.conflicts().len(), 1);
+    }
+
+    #[test]
+    fn exhausted_own_counter_refuses_to_mint_indistinguishable_versions() {
+        let mut phone = SyncStore::new("phone");
+        phone.knowledge.counters.insert("phone".to_string(), u64::MAX);
+        assert!(phone.write("doc", Value::text("v")).is_none());
+        assert!(phone.get("doc").is_none());
+        let mut v = VersionVector::new();
+        v.counters.insert("phone".to_string(), u64::MAX);
+        assert_eq!(v.increment("phone"), u64::MAX, "saturates, never wraps");
     }
 }
