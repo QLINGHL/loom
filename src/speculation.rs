@@ -41,8 +41,14 @@ pub enum SpecGate {
 }
 
 /// The budget gate (doc ch. 12): all conditions must hold to speculate.
+///
+/// Fail-closed on untrustworthy readings: a battery gauge reporting over
+/// 100% or a tool-time fraction that is NaN, infinite, or above 1.0 is a
+/// sensor fault, not a green light — `NaN < 0.4` is false, so a plain
+/// threshold comparison would let a NaN reading switch the budget gate
+/// off entirely.
 pub fn speculation_allowed(ctx: &SpecContext) -> Result<(), SpecGate> {
-    if ctx.battery_pct < 20 {
+    if !(20..=100).contains(&ctx.battery_pct) {
         return Err(SpecGate::BatteryLow);
     }
     if ctx.thermal_high {
@@ -51,7 +57,7 @@ pub fn speculation_allowed(ctx: &SpecContext) -> Result<(), SpecGate> {
     if !ctx.foreground {
         return Err(SpecGate::Background);
     }
-    if ctx.tool_time_fraction < 0.4 {
+    if !ctx.tool_time_fraction.is_finite() || !(0.4..=1.0).contains(&ctx.tool_time_fraction) {
         return Err(SpecGate::LowToolFraction);
     }
     Ok(())
@@ -142,22 +148,73 @@ impl PredicateReport {
 
 /// Validate a speculative result at commit time against the real action,
 /// the world's current versions, and the step's declared effects.
+///
+/// Every predicate fails closed on malformed input, because the report is
+/// the only thing standing between a prediction and a committed fact:
+///
+/// * `V_act` — action names are trimmed; two blank names do not "match".
+/// * `V_dep` — the read set must be non-empty (a speculation that recorded
+///   no dependencies has untracked dependencies, which is a barrier, not
+///   freshness), object names are trimmed and must be non-blank, and
+///   neither the read set nor the current-version table may carry
+///   contradictory entries for one object. Taking the *first* matching
+///   current entry would let a stale entry prepended to the table shadow
+///   the object's real, newer version.
+/// * `V_effect` — effects are matched as a multiset: each actual side
+///   effect consumes one declared occurrence, so declaring `write:cal`
+///   once does not authorize writing twice. Blank effects are never
+///   authorized, even by a blank declaration.
 pub fn validate(
     spec: &SpeculativeResult,
     actual_action: &str,
     current_versions: &[(String, u64)],
     declared_effects: &[String],
 ) -> PredicateReport {
-    let v_act = spec.predicted_action == actual_action;
-    let v_dep = spec.read_versions.iter().all(|(obj, ver)| {
-        current_versions
-            .iter()
-            .find(|(o, _)| o == obj)
-            .map(|(_, cur)| cur == ver)
-            .unwrap_or(false)
-    });
+    let predicted = spec.predicted_action.trim();
+    let v_act = !predicted.is_empty() && predicted == actual_action.trim();
+
+    let v_dep = !spec.read_versions.is_empty()
+        && spec.read_versions.iter().all(|(obj, ver)| {
+            let obj = obj.trim();
+            if obj.is_empty() {
+                return false;
+            }
+            // The read set itself must not contradict itself on this
+            // object, and every current entry for it must agree with the
+            // version that was read (at least one must exist).
+            let read_consistent = spec
+                .read_versions
+                .iter()
+                .filter(|(o, _)| o.trim() == obj)
+                .all(|(_, v)| v == ver);
+            let mut seen_current = false;
+            let current_fresh = current_versions
+                .iter()
+                .filter(|(o, _)| o.trim() == obj)
+                .all(|(_, cur)| {
+                    seen_current = true;
+                    cur == ver
+                });
+            read_consistent && seen_current && current_fresh
+        });
+
     let v_record = spec.observation_complete;
-    let v_effect = spec.extra_effects.iter().all(|e| declared_effects.contains(e));
+
+    let mut unspent: Vec<&str> = declared_effects.iter().map(|e| e.trim()).collect();
+    let v_effect = spec.extra_effects.iter().all(|effect| {
+        let effect = effect.trim();
+        if effect.is_empty() {
+            return false;
+        }
+        match unspent.iter().position(|declared| *declared == effect) {
+            Some(idx) => {
+                unspent.remove(idx);
+                true
+            }
+            None => false,
+        }
+    });
+
     PredicateReport { v_act, v_dep, v_record, v_effect }
 }
 
@@ -259,5 +316,107 @@ mod tests {
         // Declaring it makes the same speculation committable.
         let report2 = validate(&spec, "cal.read", &[("cal:event".into(), 3)], &["write:cal".into()]);
         assert!(report2.all());
+    }
+
+    #[test]
+    fn untrustworthy_budget_readings_close_the_gate() {
+        // NaN compares false against every threshold; it must not switch
+        // the budget gate off. Neither may an impossible fraction or a
+        // battery gauge reporting over 100%.
+        for fraction in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.01, 2.0] {
+            assert_eq!(
+                speculation_allowed(&SpecContext { tool_time_fraction: fraction, ..good_ctx() }),
+                Err(SpecGate::LowToolFraction),
+                "fraction {fraction} must not speculate"
+            );
+        }
+        assert_eq!(
+            speculation_allowed(&SpecContext { battery_pct: 101, ..good_ctx() }),
+            Err(SpecGate::BatteryLow)
+        );
+        assert_eq!(
+            speculation_allowed(&SpecContext { battery_pct: 255, ..good_ctx() }),
+            Err(SpecGate::BatteryLow)
+        );
+        // The honest boundaries still speculate.
+        assert!(speculation_allowed(&SpecContext {
+            battery_pct: 20,
+            tool_time_fraction: 1.0,
+            ..good_ctx()
+        })
+        .is_ok());
+        assert!(speculation_allowed(&SpecContext { battery_pct: 100, ..good_ctx() }).is_ok());
+    }
+
+    #[test]
+    fn stale_entry_cannot_shadow_the_real_current_version() {
+        // A stale (cal:event, 3) entry prepended to the version table must
+        // not hide the real current version 4 behind it.
+        let report = validate(
+            &spec_result(),
+            "cal.read",
+            &[("cal:event".into(), 3), ("cal:event".into(), 4)],
+            &[],
+        );
+        assert!(!report.v_dep);
+        assert!(!report.all());
+        // Agreeing duplicate entries are harmless.
+        let report = validate(
+            &spec_result(),
+            "cal.read",
+            &[("cal:event".into(), 3), (" cal:event ".into(), 3)],
+            &[],
+        );
+        assert!(report.all());
+    }
+
+    #[test]
+    fn empty_or_contradictory_read_set_is_not_fresh() {
+        // No recorded dependencies: untracked, not fresh.
+        let mut spec = spec_result();
+        spec.read_versions = vec![];
+        assert!(!validate(&spec, "cal.read", &[], &[]).v_dep);
+        // Blank object names track nothing.
+        spec.read_versions = vec![("  ".into(), 3)];
+        assert!(!validate(&spec, "cal.read", &[("".into(), 3)], &[]).v_dep);
+        // A read set that contradicts itself on one object is not fresh,
+        // whichever of its versions the world currently reports.
+        spec.read_versions = vec![("cal:event".into(), 3), ("cal:event".into(), 4)];
+        assert!(!validate(&spec, "cal.read", &[("cal:event".into(), 3)], &[]).v_dep);
+        assert!(!validate(&spec, "cal.read", &[("cal:event".into(), 4)], &[]).v_dep);
+        // Padded names are the same object after trimming.
+        spec.read_versions = vec![(" cal:event ".into(), 3)];
+        assert!(validate(&spec, "cal.read", &[("cal:event".into(), 3)], &[]).all());
+    }
+
+    #[test]
+    fn blank_action_names_do_not_match() {
+        let mut spec = spec_result();
+        spec.predicted_action = "  ".into();
+        let report = validate(&spec, "", &[("cal:event".into(), 3)], &[]);
+        assert!(!report.v_act);
+        // Trimming makes padded spellings of one action match.
+        spec.predicted_action = " cal.read ".into();
+        assert!(validate(&spec, "cal.read", &[("cal:event".into(), 3)], &[]).all());
+    }
+
+    #[test]
+    fn declared_effects_are_spent_per_occurrence() {
+        let mut spec = spec_result();
+        spec.extra_effects = vec!["write:cal".into(), "write:cal".into()];
+        // One declaration authorizes one write, not two.
+        let report = validate(&spec, "cal.read", &[("cal:event".into(), 3)], &["write:cal".into()]);
+        assert!(!report.v_effect);
+        let report = validate(
+            &spec,
+            "cal.read",
+            &[("cal:event".into(), 3)],
+            &["write:cal".into(), " write:cal ".into()],
+        );
+        assert!(report.all());
+        // A blank effect is never authorized, even by a blank declaration.
+        spec.extra_effects = vec![" ".into()];
+        let report = validate(&spec, "cal.read", &[("cal:event".into(), 3)], &["".into()]);
+        assert!(!report.v_effect);
     }
 }
