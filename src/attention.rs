@@ -25,6 +25,11 @@
 //!   merge into one pending interruption.
 //! * **Silence periods** — after a rejection, requests of the same category
 //!   are default-denied for a while instead of nagging.
+//!
+//! Identities are canonicalized (trimmed) before they key any state, blank
+//! identities are refused, and every priced priority actually pays its
+//! price — otherwise whitespace variants and free digest spam would make
+//! the budget, the silence period, and coalescing all optional.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
@@ -68,6 +73,9 @@ pub enum AttentionDecision {
     Silenced,
     /// The agent cannot afford this interruption right now.
     DeniedBudget,
+    /// Blank agent / intent group / category: an anonymous interruption
+    /// has no budget to charge and no one to silence, so it never happens.
+    InvalidRequest,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +143,10 @@ impl AttentionScheduler {
 
     /// The agent's current RTT EWMA (ms), if any timed response arrived.
     pub fn rtt_ewma_ms(&mut self, agent: &str) -> Option<f64> {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return None;
+        }
         self.state(agent).rtt_ewma_ms
     }
 
@@ -150,12 +162,16 @@ impl AttentionScheduler {
     }
 
     pub fn allowance_of(&mut self, agent: &str) -> f64 {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return 0.0;
+        }
         self.state(agent).allowance
     }
 
     pub fn pending_count(&self, agent: &str, intent_group: &str) -> u32 {
         self.pending
-            .get(&(agent.to_string(), intent_group.to_string()))
+            .get(&(agent.trim().to_string(), intent_group.trim().to_string()))
             .copied()
             .unwrap_or(0)
     }
@@ -163,6 +179,15 @@ impl AttentionScheduler {
     /// Ask permission to interrupt the user. The scheduler — not the agent —
     /// decides what the interruption is worth and whether it happens.
     pub fn request(&mut self, req: &InterruptRequest, now_ms: u64) -> AttentionDecision {
+        // Canonicalize identities first: " a" must not be a second agent
+        // with a fresh allowance and no silence history, and a blank
+        // identity has no budget to charge at all.
+        let agent = req.agent.trim();
+        let intent_group = req.intent_group.trim();
+        let category = req.category.trim();
+        if agent.is_empty() || intent_group.is_empty() || category.is_empty() {
+            return AttentionDecision::InvalidRequest;
+        }
         // P3 never interrupts anyone.
         if req.priority == Priority::P3 {
             return AttentionDecision::LedgerOnly;
@@ -171,7 +196,7 @@ impl AttentionScheduler {
         if req.priority != Priority::P0 {
             let until = self
                 .silenced_until
-                .get(&(req.agent.clone(), req.category.clone()))
+                .get(&(agent.to_string(), category.to_string()))
                 .copied()
                 .unwrap_or(0);
             if now_ms < until {
@@ -182,19 +207,21 @@ impl AttentionScheduler {
             Priority::P0 => {
                 // Always immediate; charged anyway (may overdraw — the debt
                 // slows the agent's future non-urgent interruptions).
-                let st = self.state(&req.agent);
+                let st = self.state(agent);
                 st.allowance -= Priority::P0.price();
                 st.charged_total += Priority::P0.price();
                 AttentionDecision::Immediate
             }
             Priority::P1 => {
-                let key = (req.agent.clone(), req.intent_group.clone());
+                let key = (agent.to_string(), intent_group.to_string());
                 if let Some(count) = self.pending.get_mut(&key) {
                     // Coalescing: merging is free — this is the incentive.
-                    *count += 1;
-                    return AttentionDecision::Coalesced { pending_count: *count };
+                    *count = count.saturating_add(1);
+                    return AttentionDecision::Coalesced {
+                        pending_count: *count,
+                    };
                 }
-                let st = self.state(&req.agent);
+                let st = self.state(agent);
                 if st.allowance >= Priority::P1.price() {
                     st.allowance -= Priority::P1.price();
                     st.charged_total += Priority::P1.price();
@@ -205,8 +232,18 @@ impl AttentionScheduler {
                 }
             }
             Priority::P2 => {
-                self.digest.push(format!("{}:{}", req.agent, req.intent_group));
-                AttentionDecision::Digest
+                // The digest is priced like everything else (price() has
+                // always said 1.0): free P2 would let an agent flood the
+                // digest — and grow it without bound — at zero cost.
+                let st = self.state(agent);
+                if st.allowance >= Priority::P2.price() {
+                    st.allowance -= Priority::P2.price();
+                    st.charged_total += Priority::P2.price();
+                    self.digest.push(format!("{agent}:{intent_group}"));
+                    AttentionDecision::Digest
+                } else {
+                    AttentionDecision::DeniedBudget
+                }
             }
             Priority::P3 => AttentionDecision::LedgerOnly,
         }
@@ -215,7 +252,7 @@ impl AttentionScheduler {
     /// The pending interruption was presented and consumed.
     pub fn drain_pending(&mut self, agent: &str, intent_group: &str) -> u32 {
         self.pending
-            .remove(&(agent.to_string(), intent_group.to_string()))
+            .remove(&(agent.trim().to_string(), intent_group.trim().to_string()))
             .unwrap_or(0)
     }
 
@@ -227,8 +264,17 @@ impl AttentionScheduler {
     /// allowance, drop the slow-start threshold to the new level, and leave
     /// slow start. Shared by rejection, ignore, and slow-response feedback.
     fn multiplicative_decrease(&mut self, agent: &str) {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return;
+        }
         let st = self.state(agent);
-        st.allowance /= 2.0;
+        // Halving a negative allowance would forgive half the P0 debt:
+        // a rejection or ignore must never pay the agent's debt down.
+        // Only timely responses retire debt (see additive_increase).
+        if st.allowance > 0.0 {
+            st.allowance /= 2.0;
+        }
         st.ssthresh = st.allowance.max(1.0);
         st.slow_start = false;
     }
@@ -237,10 +283,16 @@ impl AttentionScheduler {
     /// response until `ssthresh`, afterwards growth is linear. A negative
     /// allowance is debt from a P0 overdraw — see `on_responded`.
     fn additive_increase(&mut self, agent: &str) {
+        if agent.trim().is_empty() {
+            return;
+        }
         let max = self.max_allowance;
         let initial = self.initial_allowance;
-        let st = self.state(agent);
-        if st.allowance < 0.0 {
+        let st = self.state(agent.trim());
+        if st.allowance <= 0.0 {
+            // Debt, or exactly zero after paying for a P1: doubling zero
+            // would strand the agent at zero forever, so retire one unit
+            // (zero restarts slow start from the initial allowance).
             st.allowance += 1.0;
             if st.allowance >= 0.0 {
                 st.allowance = initial;
@@ -283,6 +335,10 @@ impl AttentionScheduler {
     /// it, so a busy user never pays for the agent's one urgent
     /// interruption twice over.
     pub fn on_responded_with_latency(&mut self, agent: &str, rtt_ms: u64) {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return;
+        }
         let in_debt = {
             let st = self.state(agent);
             st.rtt_ewma_ms = Some(match st.rtt_ewma_ms {
@@ -305,9 +361,20 @@ impl AttentionScheduler {
     /// Multiplicative decrease + the category goes silent for a while
     /// (during silence, same-category requests default to denied).
     pub fn on_rejected(&mut self, agent: &str, category: &str, now_ms: u64) {
+        let agent = agent.trim();
+        let category = category.trim();
+        if agent.is_empty() || category.is_empty() {
+            return;
+        }
         self.multiplicative_decrease(agent);
-        self.silenced_until
-            .insert((agent.to_string(), category.to_string()), now_ms + self.silence_ms);
+        // Saturating, and a later (or clock-rolled-back) rejection never
+        // shortens a silence already in force.
+        let until = now_ms.saturating_add(self.silence_ms);
+        let entry = self
+            .silenced_until
+            .entry((agent.to_string(), category.to_string()))
+            .or_insert(0);
+        *entry = (*entry).max(until);
     }
 
     /// Feedback: the user ignored an interruption (an RTT/loss signal: they
@@ -328,6 +395,42 @@ impl Default for AttentionScheduler {
 /// their surplus to the rest (water-filling). No talkative agent can starve
 /// the others (doc ch. 14).
 pub fn max_min_allocate(total: f64, demands: &[(String, f64)]) -> Vec<(String, f64)> {
+    // Fairness is per agent, so canonicalize first: whitespace variants
+    // and duplicate entries for one agent merge into a single demand
+    // (splitting one agent into many entries must not multiply its
+    // floor), blank names get nothing, and a negative or non-finite
+    // demand counts as zero — a negative demand would otherwise be
+    // "satisfied" by minting budget for everyone else beyond `total`.
+    let mut merged: Vec<(String, f64)> = Vec::new();
+    for (agent, demand) in demands {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            continue;
+        }
+        let demand = if demand.is_finite() && *demand > 0.0 {
+            *demand
+        } else if *demand == f64::INFINITY {
+            // Wanting infinitely much is just "hungry": cap at the total
+            // (or zero when the total itself is not a usable budget).
+            if total.is_finite() && total > 0.0 {
+                total
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if let Some(entry) = merged.iter_mut().find(|(a, _)| a == agent) {
+            entry.1 = (entry.1 + demand).min(if total.is_finite() && total > 0.0 {
+                total
+            } else {
+                f64::MAX
+            });
+        } else {
+            merged.push((agent.to_string(), demand));
+        }
+    }
+    let demands = &merged[..];
     let mut result: Vec<(String, f64)> = demands.iter().map(|(a, _)| (a.clone(), 0.0)).collect();
     let mut remaining = total;
     let mut unsatisfied: Vec<usize> = (0..demands.len()).collect();
@@ -459,8 +562,14 @@ mod tests {
     #[test]
     fn p2_goes_to_digest_and_p3_only_to_ledger() {
         let mut sched = AttentionScheduler::new();
-        assert_eq!(sched.request(&req("a", "g", "progress", Priority::P2), 0), AttentionDecision::Digest);
-        assert_eq!(sched.request(&req("a", "g", "info", Priority::P3), 0), AttentionDecision::LedgerOnly);
+        assert_eq!(
+            sched.request(&req("a", "g", "progress", Priority::P2), 0),
+            AttentionDecision::Digest
+        );
+        assert_eq!(
+            sched.request(&req("a", "g", "info", Priority::P3), 0),
+            AttentionDecision::LedgerOnly
+        );
         assert_eq!(sched.flush_digest(), vec!["a:g".to_string()]);
         assert!(sched.flush_digest().is_empty());
     }
@@ -515,11 +624,14 @@ mod tests {
 
     #[test]
     fn max_min_equal_split_when_all_hungry() {
-        let alloc = max_min_allocate(9.0, &[
-            ("a".into(), 100.0),
-            ("b".into(), 100.0),
-            ("c".into(), 100.0),
-        ]);
+        let alloc = max_min_allocate(
+            9.0,
+            &[
+                ("a".into(), 100.0),
+                ("b".into(), 100.0),
+                ("c".into(), 100.0),
+            ],
+        );
         assert!(alloc.iter().all(|(_, v)| *v == 3.0));
     }
 
@@ -593,5 +705,156 @@ mod tests {
         assert_eq!(sched.allowance_of("a"), 2.0);
         // A busy user never gets charged for the slowdown itself.
         assert_eq!(sched.rtt_ewma_ms("a"), Some(60_000.0));
+    }
+
+    #[test]
+    fn whitespace_variant_is_the_same_agent_not_a_fresh_budget() {
+        let mut sched = AttentionScheduler::new().with_silence_ms(60_000);
+        for _ in 0..3 {
+            sched.on_responded("a"); // allowance 8
+        }
+        sched.on_rejected("a", "confirm", 0); // allowance 4, category silenced
+                                              // " a " / " confirm " must not dodge the silence or the debt ledger.
+        let d = sched.request(&req(" a ", "g", " confirm ", Priority::P1), 1_000);
+        assert_eq!(d, AttentionDecision::Silenced);
+        assert_eq!(sched.allowance_of(" a "), 4.0);
+        // Coalescing and draining also key on the canonical identity.
+        let d1 = sched.request(&req("a", "trip", "progress", Priority::P1), 1_000);
+        assert_eq!(d1, AttentionDecision::Queued);
+        let d2 = sched.request(&req(" a", " trip ", "progress", Priority::P1), 1_000);
+        assert_eq!(d2, AttentionDecision::Coalesced { pending_count: 2 });
+        assert_eq!(sched.pending_count("a ", "trip"), 2);
+        assert_eq!(sched.drain_pending(" a ", " trip"), 2);
+    }
+
+    #[test]
+    fn blank_identity_never_interrupts_and_creates_no_state() {
+        let mut sched = AttentionScheduler::new();
+        for p in [Priority::P0, Priority::P1, Priority::P2, Priority::P3] {
+            assert_eq!(
+                sched.request(&req("  ", "g", "confirm", p), 0),
+                AttentionDecision::InvalidRequest
+            );
+            assert_eq!(
+                sched.request(&req("a", " ", "confirm", p), 0),
+                AttentionDecision::InvalidRequest
+            );
+            assert_eq!(
+                sched.request(&req("a", "g", "", p), 0),
+                AttentionDecision::InvalidRequest
+            );
+        }
+        // Blank feedback is a no-op, not a farmable anonymous allowance.
+        sched.on_responded(" ");
+        sched.on_rejected("", "confirm", 0);
+        sched.on_ignored("  ");
+        sched.on_responded_with_latency("", 10);
+        assert_eq!(sched.allowance_of(" "), 0.0);
+        assert_eq!(sched.rtt_ewma_ms(""), None);
+    }
+
+    #[test]
+    fn p2_digest_pays_its_price() {
+        let mut sched = AttentionScheduler::new(); // allowance 1.0
+        assert_eq!(
+            sched.request(&req("a", "g1", "progress", Priority::P2), 0),
+            AttentionDecision::Digest
+        );
+        assert_eq!(sched.allowance_of("a"), 0.0, "P2 costs its listed price");
+        // No allowance left: the digest cannot be flooded for free.
+        assert_eq!(
+            sched.request(&req("a", "g2", "progress", Priority::P2), 0),
+            AttentionDecision::DeniedBudget
+        );
+        assert_eq!(sched.flush_digest(), vec!["a:g1".to_string()]);
+    }
+
+    #[test]
+    fn zero_allowance_restarts_instead_of_stranding_the_agent() {
+        let mut sched = AttentionScheduler::new();
+        sched.on_responded("a"); // 1 -> 2
+        let d = sched.request(&req("a", "g", "confirm", Priority::P1), 0);
+        assert_eq!(d, AttentionDecision::Queued);
+        assert_eq!(sched.allowance_of("a"), 0.0);
+        // Doubling zero would strand the agent forever; a response
+        // restarts slow start from the initial allowance instead.
+        sched.on_responded("a");
+        assert_eq!(sched.allowance_of("a"), 1.0);
+        sched.on_responded("a");
+        assert_eq!(sched.allowance_of("a"), 2.0);
+    }
+
+    #[test]
+    fn rejection_and_ignore_do_not_forgive_p0_debt() {
+        let mut sched = AttentionScheduler::new();
+        sched.request(&req("a", "g", "transfer", Priority::P0), 0);
+        assert_eq!(sched.allowance_of("a"), -4.0);
+        // Halving -4.0 would forgive half the debt; MD must not.
+        sched.on_rejected("a", "confirm", 0);
+        assert_eq!(sched.allowance_of("a"), -4.0);
+        sched.on_ignored("a");
+        assert_eq!(sched.allowance_of("a"), -4.0);
+        // Only timely responses retire it, one unit at a time.
+        sched.on_responded("a");
+        assert_eq!(sched.allowance_of("a"), -3.0);
+    }
+
+    #[test]
+    fn silence_never_shortens_and_never_overflows() {
+        let mut sched = AttentionScheduler::new().with_silence_ms(60_000);
+        for _ in 0..3 {
+            sched.on_responded("a");
+        }
+        sched.on_rejected("a", "confirm", 100_000); // silenced until 160_000
+                                                    // A clock-rolled-back rejection must not shorten the silence.
+        sched.on_rejected("a", "confirm", 0);
+        let d = sched.request(&req("a", "g", "confirm", Priority::P1), 150_000);
+        assert_eq!(d, AttentionDecision::Silenced);
+        // Near u64::MAX the expiry saturates instead of wrapping open.
+        let mut sched2 = AttentionScheduler::new().with_silence_ms(60_000);
+        for _ in 0..3 {
+            sched2.on_responded("a");
+        }
+        sched2.on_rejected("a", "confirm", u64::MAX - 1_000);
+        let d2 = sched2.request(&req("a", "g", "confirm", Priority::P1), u64::MAX - 500);
+        assert_eq!(d2, AttentionDecision::Silenced);
+    }
+
+    #[test]
+    fn max_min_sanitizes_demands_and_merges_duplicate_agents() {
+        // A negative demand must not mint budget beyond the total.
+        let alloc = max_min_allocate(10.0, &[("a".into(), -100.0), ("b".into(), 100.0)]);
+        let total: f64 = alloc.iter().map(|(_, v)| v).sum();
+        assert!(total <= 10.0, "allocated {total} of 10");
+        assert_eq!(alloc.iter().find(|(a, _)| a == "a").unwrap().1, 0.0);
+        // NaN demand counts as zero; infinite demand is just hungry.
+        let alloc = max_min_allocate(
+            10.0,
+            &[
+                ("a".into(), f64::NAN),
+                ("b".into(), f64::INFINITY),
+                ("c".into(), 2.0),
+            ],
+        );
+        assert_eq!(alloc.iter().find(|(a, _)| a == "a").unwrap().1, 0.0);
+        assert_eq!(alloc.iter().find(|(a, _)| a == "c").unwrap().1, 2.0);
+        assert_eq!(alloc.iter().find(|(a, _)| a == "b").unwrap().1, 8.0);
+        // Splitting one agent into duplicate/whitespace entries must not
+        // multiply its floor: "a" + " a " is one agent against "b".
+        let alloc = max_min_allocate(
+            10.0,
+            &[
+                ("a".into(), 100.0),
+                (" a ".into(), 100.0),
+                ("b".into(), 100.0),
+            ],
+        );
+        assert_eq!(alloc.len(), 2);
+        assert!(alloc.iter().all(|(_, v)| *v == 5.0));
+        // Blank names get nothing; a non-finite total allocates nothing.
+        let alloc = max_min_allocate(10.0, &[("  ".into(), 100.0), ("b".into(), 3.0)]);
+        assert_eq!(alloc, vec![("b".to_string(), 3.0)]);
+        let alloc = max_min_allocate(f64::NAN, &[("b".into(), 3.0)]);
+        assert_eq!(alloc, vec![("b".to_string(), 0.0)]);
     }
 }
