@@ -28,7 +28,7 @@ fn main() {
     let mut slice = RobotSlice::new();
     slice.register_tools(&mut kernel);
     for _ in 0..6 {
-        kernel.record_confirmation(AGENT);
+        kernel.record_confirmation("operator", AGENT);
     }
     println!("[信任] 用户历次确认已把 robot-agent 的信任等级提到 {}", kernel.trust_level(AGENT));
     let caps = slice.request_caps(&mut kernel).expect("caps");

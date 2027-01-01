@@ -761,8 +761,8 @@ mod tests {
         slice.register_tools(&mut kernel);
         // Write (Medium-risk) capabilities need trust level ≥ 1: two user
         // confirmations earn it (progressive grants, doc ch. 9).
-        kernel.record_confirmation(AGENT);
-        kernel.record_confirmation(AGENT);
+        kernel.record_confirmation("operator", AGENT);
+        kernel.record_confirmation("operator", AGENT);
         let caps = slice.request_caps(&mut kernel).expect("caps");
         let versions = slice.schema_versions(&kernel);
         slice.seed_memory(&mut kernel, clock.now_ms()).expect("seed memory");

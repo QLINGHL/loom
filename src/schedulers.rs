@@ -874,6 +874,29 @@ impl RealtimeChannel {
 // Trust scheduler: permissions as a gradually granted, revocable resource.
 // ---------------------------------------------------------------------------
 
+/// One-shot proof that a human actually confirmed something. Fields are
+/// private, it is not `Clone`, and the mint is crate-internal: the
+/// kernel's operator channel (and a yield approval, which *is* a human
+/// decision) mints one per confirmation and `record_confirmation`
+/// consumes it. Code holding only a [`TrustScheduler`] — model-side code
+/// included — cannot fabricate confirmations to raise its own trust
+/// level, the same construction as the e-stop's `HumanReset`.
+#[derive(Debug)]
+pub struct UserConfirmation {
+    operator: String,
+}
+
+impl UserConfirmation {
+    pub(crate) fn mint(operator: &str) -> Self {
+        UserConfirmation { operator: operator.trim().to_string() }
+    }
+
+    /// Who confirmed (audit name; never blank for a counted confirmation).
+    pub fn operator(&self) -> &str {
+        &self.operator
+    }
+}
+
 pub struct TrustScheduler {
     levels: HashMap<String, u8>,
     confirmations: HashMap<String, u32>,
@@ -884,24 +907,43 @@ impl TrustScheduler {
         TrustScheduler { levels: HashMap::new(), confirmations: HashMap::new() }
     }
 
+    /// Agent identities are trimmed before they touch state, so
+    /// `" agent"` is the same agent as `"agent"` — a padded name must
+    /// not open a fresh trust record (or a fresh quota group).
+    fn key(agent: &str) -> &str {
+        agent.trim()
+    }
+
     /// 0 = read-only narrow grants; grows with user confirmations.
     pub fn level(&self, agent: &str) -> u8 {
-        self.levels.get(agent).copied().unwrap_or(0)
+        self.levels.get(Self::key(agent)).copied().unwrap_or(0)
     }
 
     /// Each user confirmation is evidence; two confirmations raise the
-    /// level by one, capped at 3 (doc ch. 9: progressive grants).
-    pub fn record_confirmation(&mut self, agent: &str) -> u8 {
+    /// level by one, capped at 3 (doc ch. 9: progressive grants). The
+    /// confirmation must arrive as a one-shot [`UserConfirmation`]
+    /// credential — there is no self-service path. A blank agent or a
+    /// blank operator records nothing (confirmations are never
+    /// anonymous, and a nameless agent accrues no trust).
+    pub fn record_confirmation(&mut self, agent: &str, confirmation: UserConfirmation) -> u8 {
+        let agent = Self::key(agent);
+        if agent.is_empty() || confirmation.operator.is_empty() {
+            return self.level(agent);
+        }
         let n = self.confirmations.entry(agent.to_string()).or_insert(0);
-        *n += 1;
+        *n = n.saturating_add(1);
         let level = (*n / 2).min(3) as u8;
         self.levels.insert(agent.to_string(), level);
         level
     }
 
     /// Minimum trust level per plan risk: Low 0, Medium 1, High 2,
-    /// Critical 3.
+    /// Critical 3. A blank agent is authorized for nothing, not even
+    /// Low: an unnamed caller has no identity to grant to.
     pub fn authorize(&self, agent: &str, risk: Risk) -> bool {
+        if Self::key(agent).is_empty() {
+            return false;
+        }
         let needed = match risk {
             Risk::Low => 0,
             Risk::Medium => 1,
@@ -912,7 +954,13 @@ impl TrustScheduler {
     }
 
     /// Task end / incident response: drop the agent back to zero.
+    /// (Fail-safe direction, so no credential: resetting can only
+    /// reduce what an agent may do.)
     pub fn reset(&mut self, agent: &str) {
+        let agent = Self::key(agent);
+        if agent.is_empty() {
+            return;
+        }
         self.levels.insert(agent.to_string(), 0);
         self.confirmations.insert(agent.to_string(), 0);
     }
@@ -972,30 +1020,101 @@ impl std::fmt::Display for QuotaError {
 }
 impl std::error::Error for QuotaError {}
 
-#[derive(Debug, Clone)]
+/// One held capability slot, as an uncloneable credential bound to the
+/// group that issued it. Releasing a slot requires presenting the
+/// credential that acquiring it minted, and the release consumes it:
+/// nobody can free slots they do not hold (which would undercount
+/// `held_caps` and let the group hold more capabilities than
+/// `cap_slots`), and one slot cannot be released twice. Dropping the
+/// credential without releasing keeps the slot occupied — conservative,
+/// never a bypass.
+#[derive(Debug)]
+pub struct CapSlot {
+    group_id: u64,
+    slot_id: u64,
+}
+
+impl CapSlot {
+    /// Which acquisition of its group this slot was (audit only).
+    pub fn slot_id(&self) -> u64 {
+        self.slot_id
+    }
+}
+
+/// Process-unique group identities, so a `CapSlot` minted by one group
+/// is never accepted by another — not even a later group with the same
+/// quotas. (Same construction as the concurrency store id.)
+static NEXT_GROUP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// One agent group's quota state. All fields are private with read-only
+/// accessors: usage counters and budgets are kernel bookkeeping, and a
+/// public field would let any holder reset `used_tokens` to zero or
+/// raise its own budget — the quota would be a suggestion. Not
+/// `Clone`: a cloned group would share the identity its `CapSlot`
+/// credentials are bound to while keeping separate counters.
+#[derive(Debug)]
 pub struct AgentGroup {
-    pub quotas: Quotas,
-    pub used_tokens: u64,
-    pub used_bytes: u64,
-    pub held_caps: usize,
-    pub used_side_effects: u32,
-    pub used_attention: u32,
+    id: u64,
+    quotas: Quotas,
+    used_tokens: u64,
+    used_bytes: u64,
+    held_caps: usize,
+    next_slot_id: u64,
+    used_side_effects: u32,
+    used_attention: u32,
 }
 
 impl AgentGroup {
     pub fn new(quotas: Quotas) -> Self {
         AgentGroup {
+            id: NEXT_GROUP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             quotas,
             used_tokens: 0,
             used_bytes: 0,
             held_caps: 0,
+            next_slot_id: 1,
             used_side_effects: 0,
             used_attention: 0,
         }
     }
 
+    pub fn quotas(&self) -> &Quotas {
+        &self.quotas
+    }
+
+    pub fn used_tokens(&self) -> u64 {
+        self.used_tokens
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    pub fn held_caps(&self) -> usize {
+        self.held_caps
+    }
+
+    pub fn used_side_effects(&self) -> u32 {
+        self.used_side_effects
+    }
+
+    pub fn used_attention(&self) -> u32 {
+        self.used_attention
+    }
+
+    /// Test-only budget adjustment: production code has no path that
+    /// rewrites a group's budget after creation — the group itself
+    /// certainly cannot.
+    #[cfg(test)]
+    pub(crate) fn set_side_effect_budget(&mut self, budget: u32) {
+        self.quotas.side_effect_budget = budget;
+    }
+
     pub fn try_consume_tokens(&mut self, n: u64) -> Result<(), QuotaError> {
-        if self.used_tokens + n > self.quotas.token_budget {
+        // Compare against the remainder, never `used + n`: a huge `n`
+        // would overflow the sum (panic in debug, wrap past the budget
+        // in release) instead of being refused.
+        if n > self.quotas.token_budget.saturating_sub(self.used_tokens) {
             return Err(QuotaError::Tokens);
         }
         self.used_tokens += n;
@@ -1003,23 +1122,35 @@ impl AgentGroup {
     }
 
     pub fn try_consume_bytes(&mut self, n: u64) -> Result<(), QuotaError> {
-        if self.used_bytes + n > self.quotas.bytes_budget {
+        if n > self.quotas.bytes_budget.saturating_sub(self.used_bytes) {
             return Err(QuotaError::Bytes);
         }
         self.used_bytes += n;
         Ok(())
     }
 
-    pub fn try_acquire_cap(&mut self) -> Result<(), QuotaError> {
-        if self.held_caps >= self.quotas.cap_slots {
+    /// Take one capability slot, returning its release credential. If
+    /// the slot-id space is exhausted the acquisition is refused rather
+    /// than minting a duplicate credential.
+    pub fn try_acquire_cap(&mut self) -> Result<CapSlot, QuotaError> {
+        if self.held_caps >= self.quotas.cap_slots || self.next_slot_id == u64::MAX {
             return Err(QuotaError::CapSlots);
         }
+        let slot = CapSlot { group_id: self.id, slot_id: self.next_slot_id };
+        self.next_slot_id += 1;
         self.held_caps += 1;
-        Ok(())
+        Ok(slot)
     }
 
-    pub fn release_cap(&mut self) {
+    /// Release one held slot. A credential minted by another group is
+    /// refused and handed back, so the rightful group can still
+    /// release it; this group's count is untouched.
+    pub fn release_cap(&mut self, slot: CapSlot) -> Result<(), CapSlot> {
+        if slot.group_id != self.id {
+            return Err(slot);
+        }
         self.held_caps = self.held_caps.saturating_sub(1);
+        Ok(())
     }
 
     /// Would one more side effect fit the budget? Checked without
@@ -1518,18 +1649,42 @@ mod tests {
         let mut trust = TrustScheduler::new();
         assert!(trust.authorize("a", Risk::Low));
         assert!(!trust.authorize("a", Risk::Medium));
-        trust.record_confirmation("a");
-        trust.record_confirmation("a");
+        trust.record_confirmation("a", UserConfirmation::mint("op"));
+        trust.record_confirmation("a", UserConfirmation::mint("op"));
         assert_eq!(trust.level("a"), 1);
         assert!(trust.authorize("a", Risk::Medium));
         assert!(!trust.authorize("a", Risk::High));
         for _ in 0..4 {
-            trust.record_confirmation("a");
+            trust.record_confirmation("a", UserConfirmation::mint("op"));
         }
         assert_eq!(trust.level("a"), 3);
         assert!(trust.authorize("a", Risk::Critical));
         trust.reset("a");
         assert!(!trust.authorize("a", Risk::Medium));
+    }
+
+    #[test]
+    fn trust_identity_is_canonical_and_blank_never_accrues() {
+        let mut trust = TrustScheduler::new();
+        // A padded name is the same agent, not a fresh record.
+        trust.record_confirmation(" a ", UserConfirmation::mint("op"));
+        trust.record_confirmation("a", UserConfirmation::mint("op"));
+        assert_eq!(trust.level("a"), 1);
+        assert_eq!(trust.level("  a"), 1);
+        // Blank agent: no trust accrues, nothing is authorized — not
+        // even Low.
+        for _ in 0..6 {
+            assert_eq!(trust.record_confirmation("  ", UserConfirmation::mint("op")), 0);
+        }
+        assert_eq!(trust.level(""), 0);
+        assert!(!trust.authorize("", Risk::Low));
+        assert!(!trust.authorize("   ", Risk::Low));
+        // Blank operator: the confirmation is anonymous and not counted.
+        assert_eq!(trust.record_confirmation("b", UserConfirmation::mint("  ")), 0);
+        assert_eq!(trust.level("b"), 0);
+        // Reset under a padded name resets the canonical record.
+        trust.reset(" a ");
+        assert_eq!(trust.level("a"), 0);
     }
 
     #[test]
@@ -1545,14 +1700,65 @@ mod tests {
         assert_eq!(g.try_consume_tokens(1), Err(QuotaError::Tokens));
         assert!(g.try_consume_bytes(1_000).is_ok());
         assert_eq!(g.try_consume_bytes(1), Err(QuotaError::Bytes));
-        assert!(g.try_acquire_cap().is_ok());
-        assert_eq!(g.try_acquire_cap(), Err(QuotaError::CapSlots));
-        g.release_cap();
+        let slot = g.try_acquire_cap().unwrap();
+        assert_eq!(g.try_acquire_cap().unwrap_err(), QuotaError::CapSlots);
+        g.release_cap(slot).unwrap();
         assert!(g.try_acquire_cap().is_ok());
         assert!(g.try_consume_side_effect().is_ok());
         assert_eq!(g.try_consume_side_effect(), Err(QuotaError::SideEffects));
         assert!(g.try_consume_attention().is_ok());
         assert_eq!(g.try_consume_attention(), Err(QuotaError::Attention));
+    }
+
+    #[test]
+    fn quota_consumption_cannot_overflow_past_the_budget() {
+        let mut g = AgentGroup::new(Quotas {
+            token_budget: 100,
+            bytes_budget: 1_000,
+            cap_slots: 1,
+            side_effect_budget: 1,
+            attention_budget: 1,
+        });
+        g.try_consume_tokens(50).unwrap();
+        // used + n would overflow: refused, usage unchanged.
+        assert_eq!(g.try_consume_tokens(u64::MAX), Err(QuotaError::Tokens));
+        assert_eq!(g.used_tokens(), 50);
+        g.try_consume_bytes(500).unwrap();
+        assert_eq!(g.try_consume_bytes(u64::MAX), Err(QuotaError::Bytes));
+        assert_eq!(g.used_bytes(), 500);
+        // Exactly the remainder still fits.
+        assert!(g.try_consume_tokens(50).is_ok());
+        assert!(g.try_consume_bytes(500).is_ok());
+    }
+
+    #[test]
+    fn cap_slot_release_requires_the_issuing_groups_credential() {
+        let quotas = || Quotas {
+            token_budget: 0,
+            bytes_budget: 0,
+            cap_slots: 1,
+            side_effect_budget: 0,
+            attention_budget: 0,
+        };
+        let mut a = AgentGroup::new(quotas());
+        let mut b = AgentGroup::new(quotas());
+        let slot_a = a.try_acquire_cap().unwrap();
+        // B cannot free A's slot to make room in A; the credential is
+        // handed back and A is still full.
+        let slot_a = b.release_cap(slot_a).unwrap_err();
+        assert_eq!(b.held_caps(), 0);
+        assert_eq!(a.held_caps(), 1);
+        assert_eq!(a.try_acquire_cap().unwrap_err(), QuotaError::CapSlots);
+        // The rightful group releases it, exactly once (the credential
+        // is consumed, so there is no second release to make).
+        a.release_cap(slot_a).unwrap();
+        assert_eq!(a.held_caps(), 0);
+        let slot_a2 = a.try_acquire_cap().unwrap();
+        assert_ne!(slot_a2.slot_id(), 1, "slot ids are not reused");
+        // Losing a credential without releasing keeps the slot held.
+        let _ = slot_a2;
+        assert_eq!(a.held_caps(), 1);
+        assert_eq!(a.try_acquire_cap().unwrap_err(), QuotaError::CapSlots);
     }
 
     fn fault(query: &str, confidence: f64, attempt: u32) -> SemanticFault {

@@ -543,8 +543,8 @@ fn robot_trial_setup() -> (Kernel, RobotSlice, HashMap<String, Capability>, Hash
     let mut kernel = Kernel::new(b"p0-rerun-secret".to_vec(), clock.clone());
     let slice = RobotSlice::new();
     slice.register_tools(&mut kernel);
-    kernel.record_confirmation(AGENT);
-    kernel.record_confirmation(AGENT);
+    kernel.record_confirmation("operator", AGENT);
+    kernel.record_confirmation("operator", AGENT);
     let caps = slice.request_caps(&mut kernel).expect("caps");
     let versions = slice.schema_versions(&kernel);
     slice.seed_memory(&mut kernel, clock.now_ms()).expect("seed memory");

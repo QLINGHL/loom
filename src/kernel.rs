@@ -47,7 +47,7 @@ use crate::safety::{
     CollisionEvent, HumanReset, PhysicalAction, ResetAuthority, SafetyError, SafetyMonitor,
 };
 pub use crate::schedulers::{AgentGroup, Quotas};
-use crate::schedulers::{QuotaError, TrustScheduler};
+use crate::schedulers::{CapSlot, QuotaError, TrustScheduler, UserConfirmation};
 use crate::speculation::{barrier_for, Barrier, StepProfile};
 use crate::taint::{Tainted, UserAttestation};
 use crate::tools::{Tool, ToolError, ToolRegistry};
@@ -342,6 +342,11 @@ pub struct Kernel {
     tasks: HashMap<u64, Task>,
     contexts: HashMap<u64, ContextHandle>,
     groups: HashMap<String, AgentGroup>,
+    /// Capability-slot credentials by cap id, with the canonical group
+    /// key that issued each: a slot is released back to its group when
+    /// the cap is revoked, and transferred (not re-acquired) on
+    /// renewal. A cap with no entry here holds no slot.
+    cap_slots: HashMap<u64, (String, CapSlot)>,
     trust: TrustScheduler,
     yields: HashMap<u64, YieldTicket>,
     watches: Vec<WatchSub>,
@@ -377,6 +382,7 @@ impl Kernel {
             tasks: HashMap::new(),
             contexts: HashMap::new(),
             groups: HashMap::new(),
+            cap_slots: HashMap::new(),
             trust: TrustScheduler::new(),
             yields: HashMap::new(),
             watches: Vec::new(),
@@ -438,13 +444,29 @@ impl Kernel {
     }
 
     /// A user confirmation outside any specific yield (still evidence for
-    /// the trust scheduler's progressive grants).
-    pub fn record_confirmation(&mut self, agent: &str) -> u8 {
-        self.trust.record_confirmation(agent)
+    /// the trust scheduler's progressive grants). This is the operator
+    /// channel, like `estop_reset`: calling it *is* the human
+    /// confirmation, so it mints the one-shot credential the trust
+    /// scheduler requires. A blank operator or blank agent records
+    /// nothing and returns `None` — confirmations are never anonymous,
+    /// and there is no self-service path for an agent to raise its own
+    /// trust level.
+    pub fn record_confirmation(&mut self, operator: &str, agent: &str) -> Option<u8> {
+        if operator.trim().is_empty() || agent.trim().is_empty() {
+            return None;
+        }
+        Some(self.trust.record_confirmation(agent, UserConfirmation::mint(operator)))
     }
 
     pub fn quota_state(&self, agent: &str) -> Option<&AgentGroup> {
-        self.groups.get(agent)
+        self.groups.get(Self::group_key(agent).as_str())
+    }
+
+    /// Canonical quota-group key: agent identities are trimmed, so a
+    /// padded name cannot open a fresh group with a fresh budget while
+    /// the unpadded name's budget is exhausted.
+    fn group_key(agent: &str) -> String {
+        agent.trim().to_string()
     }
 
     /// How many times a capability has been consumed (audit
@@ -530,7 +552,7 @@ impl Kernel {
             id,
             Task { id, agent: agent.to_string(), goal: goal.to_string(), constraints, status: TaskStatus::Active },
         );
-        self.groups.entry(agent.to_string()).or_insert_with(|| AgentGroup::new(quotas));
+        self.groups.entry(Self::group_key(agent)).or_insert_with(|| AgentGroup::new(quotas));
         self.log(agent, LedgerKind::IntentSubmitted, None, None, None, None, format!("goal: {goal}"));
         id
     }
@@ -590,18 +612,26 @@ impl Kernel {
             self.log(agent, LedgerKind::ActDenied, Some(&scope.tool), None, None, None, format!("trust level {} too low for {} risk", self.trust.level(agent), risk.name()));
             return Err(KernelError::TrustDenied { risk });
         }
+        let key = Self::group_key(agent);
         let group = self
             .groups
-            .entry(agent.to_string())
+            .entry(key.clone())
             .or_insert_with(|| AgentGroup::new(Quotas::generous()));
-        group.try_acquire_cap()?;
+        let slot = group.try_acquire_cap()?;
         let tool = scope.tool.clone();
         let cap = self.authority.issue(agent, scope, ttl_ms);
+        self.cap_slots.insert(cap.id(), (key, slot));
         self.log(agent, LedgerKind::CapIssued, Some(&tool), None, Some(&cap), None, format!("cap {} issued", cap.id()));
         Ok(cap)
     }
 
     /// Attenuated delegation (the only way to derive a capability).
+    /// Derivation is not a side door around the two `cap_request`
+    /// gates: the new holder's trust level must cover the narrower
+    /// scope's risk, and the child occupies a capability slot in the
+    /// new holder's group — otherwise one issued cap could be
+    /// attenuated into unbounded caps for untrusted holders. A refused
+    /// attenuation releases the slot it tentatively took.
     pub fn cap_attenuate(
         &mut self,
         parent: &Capability,
@@ -609,7 +639,27 @@ impl Kernel {
         narrower: Scope,
         ttl_ms: u64,
     ) -> Result<Capability, KernelError> {
-        let child = self.authority.attenuate(parent, new_holder, narrower, ttl_ms)?;
+        let risk = derive_risk(&narrower.effects);
+        if !self.trust.authorize(new_holder, risk) {
+            self.log(new_holder, LedgerKind::ActDenied, Some(&narrower.tool), None, Some(parent), None, format!("attenuation refused: trust level {} too low for {} risk", self.trust.level(new_holder), risk.name()));
+            return Err(KernelError::TrustDenied { risk });
+        }
+        let key = Self::group_key(new_holder);
+        let slot = self
+            .groups
+            .entry(key.clone())
+            .or_insert_with(|| AgentGroup::new(Quotas::generous()))
+            .try_acquire_cap()?;
+        let child = match self.authority.attenuate(parent, new_holder, narrower, ttl_ms) {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(group) = self.groups.get_mut(&key) {
+                    let _ = group.release_cap(slot);
+                }
+                return Err(e.into());
+            }
+        };
+        self.cap_slots.insert(child.id(), (key, slot));
         self.log(new_holder, LedgerKind::CapIssued, Some(&child.claims.scope.tool), None, Some(&child), None, format!("attenuated from cap {}", parent.id()));
         Ok(child)
     }
@@ -633,6 +683,12 @@ impl Kernel {
             return Err(KernelError::TrustDenied { risk });
         }
         let renewed = self.authority.renew(cap, ttl_ms, ctx)?;
+        // The old token is superseded: its slot transfers to the
+        // renewed token rather than being re-acquired (renewal must
+        // not need a second free slot) or leaked.
+        if let Some(slot) = self.cap_slots.remove(&cap.id()) {
+            self.cap_slots.insert(renewed.id(), slot);
+        }
         self.log(cap.holder(), LedgerKind::CapRenewed, Some(&renewed.claims.scope.tool), None, Some(&renewed), None, format!("cap {} renewed as cap {} ({} risk re-evaluated)", cap.id(), renewed.id(), risk.name()));
         Ok(renewed)
     }
@@ -662,6 +718,15 @@ impl Kernel {
             return report;
         }
         let dead: std::collections::HashSet<u64> = revoked.iter().copied().collect();
+
+        // Dead caps free their capability slots back to their groups.
+        for cap_id in &revoked {
+            if let Some((key, slot)) = self.cap_slots.remove(cap_id) {
+                if let Some(group) = self.groups.get_mut(&key) {
+                    let _ = group.release_cap(slot);
+                }
+            }
+        }
 
         // Held physical actions under a dead cap: drop, never re-dispatch.
         let held_dead: Vec<u64> = self
@@ -1011,7 +1076,7 @@ impl Kernel {
         if manifest.has_side_effects() {
             let group = self
                 .groups
-                .entry(agent.to_string())
+                .entry(Self::group_key(agent))
                 .or_insert_with(|| AgentGroup::new(Quotas::generous()));
             if let Err(e) = group.check_side_effect() {
                 self.log(agent, LedgerKind::ActDenied, Some(tool), Some(resource), Some(cap), Some(txn), format!("{e}"));
@@ -1077,7 +1142,7 @@ impl Kernel {
         if manifest.has_side_effects() {
             let group = self
                 .groups
-                .entry(agent.to_string())
+                .entry(Self::group_key(agent))
                 .or_insert_with(|| AgentGroup::new(Quotas::generous()));
             group.try_consume_side_effect()?;
         }
@@ -1417,7 +1482,7 @@ impl Kernel {
     ) -> Result<u64, KernelError> {
         let group = self
             .groups
-            .entry(agent.to_string())
+            .entry(Self::group_key(agent))
             .or_insert_with(|| AgentGroup::new(Quotas::generous()));
         group.try_consume_attention()?;
         let id = self.next_yield;
@@ -1456,7 +1521,7 @@ impl Kernel {
         let agent = ticket.agent.clone();
         let attestation = if decision == Decision::Approve {
             // An approving human is trust evidence (progressive grants).
-            self.trust.record_confirmation(&agent);
+            self.trust.record_confirmation(&agent, UserConfirmation::mint("yield-approval"));
             Some(UserAttestation::mint(id))
         } else {
             None
@@ -1813,7 +1878,7 @@ mod tests {
     /// Raise an agent's trust to max via confirmations.
     fn trust_up(k: &mut Kernel, agent: &str) {
         for _ in 0..6 {
-            k.record_confirmation(agent);
+            k.record_confirmation("operator", agent);
         }
     }
 
@@ -2620,6 +2685,7 @@ mod tests {
     fn revoke_parent_cascades_to_txn_running_under_child_cap() {
         let (mut k, _c) = setup();
         trust_up(&mut k, "agent");
+        trust_up(&mut k, "sub");
         let parent = cal_cap(&mut k, "agent");
         let child = k
             .cap_attenuate(&parent, "sub", Scope::new("cal.write", &["calendar"], &[Effect::Write]), 300_000)
@@ -2811,14 +2877,55 @@ mod tests {
         trust_up(&mut k, "agent");
         let cap = cal_cap(&mut k, "agent");
         let txn = k.txn_begin("agent", vec![]);
-        k.groups.get_mut("agent").unwrap().quotas.side_effect_budget = 0;
+        k.groups.get_mut("agent").unwrap().set_side_effect_budget(0);
         let err = k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions::default());
         assert!(matches!(err, Err(KernelError::Quota(QuotaError::SideEffects))));
         assert_eq!(k.cap_uses(cap.id()), 0, "quota refusal burns no use");
         // Budget restored: the same cap still works and spends once.
-        k.groups.get_mut("agent").unwrap().quotas.side_effect_budget = 100;
+        k.groups.get_mut("agent").unwrap().set_side_effect_budget(100);
         k.act("agent", txn, &cap, "cal.write", "calendar", write_args(), ActOptions::default()).unwrap();
         assert_eq!(k.cap_uses(cap.id()), 1);
+    }
+
+    #[test]
+    fn confirmation_needs_an_operator_and_attenuation_is_not_a_side_door() {
+        let (mut k, _c) = setup();
+        // Anonymous confirmations record nothing; a nameless agent
+        // accrues no trust either.
+        assert_eq!(k.record_confirmation("  ", "agent"), None);
+        assert_eq!(k.record_confirmation("operator", "  "), None);
+        assert_eq!(k.trust_level("agent"), 0);
+        trust_up(&mut k, "agent");
+        let parent = cal_cap(&mut k, "agent");
+        // The child holder's trust must cover the scope: "sub" has no
+        // confirmations, so a Medium (Write) attenuation is refused and
+        // takes no slot in sub's group.
+        let err = k.cap_attenuate(&parent, "sub", Scope::new("cal.write", &["calendar"], &[Effect::Write]), 300_000);
+        assert!(matches!(err, Err(KernelError::TrustDenied { risk: Risk::Medium })));
+        assert!(k.quota_state("sub").is_none_or(|g| g.held_caps() == 0));
+        // With trust, attenuation succeeds and occupies a slot; revoking
+        // the parent frees both slots back to their groups.
+        trust_up(&mut k, "sub");
+        let child = k
+            .cap_attenuate(&parent, "sub", Scope::new("cal.write", &["calendar"], &[Effect::Write]), 300_000)
+            .unwrap();
+        assert_eq!(k.quota_state("agent").unwrap().held_caps(), 1);
+        assert_eq!(k.quota_state("sub").unwrap().held_caps(), 1);
+        k.cap_revoke(parent.id());
+        assert_eq!(k.quota_state("agent").unwrap().held_caps(), 0, "parent slot freed");
+        assert_eq!(k.quota_state("sub").unwrap().held_caps(), 0, "child slot freed with the subtree");
+        let _ = child;
+    }
+
+    #[test]
+    fn padded_agent_name_shares_the_quota_group() {
+        let (mut k, _c) = setup();
+        trust_up(&mut k, "agent");
+        let _cap = cal_cap(&mut k, "agent");
+        // Same group under the padded name: no fresh budget, and the
+        // held slot is visible through either spelling.
+        assert_eq!(k.quota_state(" agent ").unwrap().held_caps(), 1);
+        assert_eq!(k.trust_level(" agent"), 3);
     }
 
     #[test]

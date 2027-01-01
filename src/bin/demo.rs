@@ -148,7 +148,7 @@ fn main() {
     let task = kernel.intent_submit("travel-agent", "下周去上海出差，帮我把行程排一下", vec!["预算内".into()], Quotas::generous());
     println!("[意图] intent_submit → task {task}");
     for _ in 0..6 {
-        kernel.record_confirmation("travel-agent");
+        kernel.record_confirmation("operator", "travel-agent");
     }
     println!("[信任] 用户历次确认已把 travel-agent 的信任等级提到 {}", kernel.trust_level("travel-agent"));
 

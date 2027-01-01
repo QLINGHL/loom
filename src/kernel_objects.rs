@@ -52,7 +52,7 @@ use crate::capabilities::{CapClaims, CapError, Capability, CapabilityAuthority, 
 use crate::intent::Budget;
 use crate::kernel::MEMORY_HALF_LIFE_MS;
 use crate::memory::{FactCategory, Memory, MemoryError, Provenance, Recall};
-use crate::schedulers::{AgentGroup, QuotaError, Quotas};
+use crate::schedulers::{AgentGroup, CapSlot, QuotaError, Quotas};
 use crate::taint::{Tainted, TrustLabel};
 use crate::trace::{DecisionKind, DecisionTrace, ModelParams};
 use crate::transactions::{
@@ -276,13 +276,17 @@ impl KernelIntent {
 /// agent group whose five quotas bound what it may spend (doc ch. 8).
 /// The group is the cgroup analogue: exceeding any quota means the kernel
 /// throttles the agent, it does not mean the request is retried for free.
-#[derive(Debug, Clone)]
+/// Not `Clone`: the quota group and its slot credentials are unique
+/// kernel bookkeeping — a clone would fork the counters while sharing
+/// the identity the credentials are bound to.
+#[derive(Debug)]
 pub struct KernelAgent {
     pub id: String,
     pub group: String,
     pub group_state: AgentGroup,
-    /// Capability ids currently held by this agent.
-    pub held_caps: Vec<u64>,
+    /// Capabilities currently held, each with the quota-slot credential
+    /// that releasing it must present.
+    held_caps: Vec<(u64, CapSlot)>,
 }
 
 impl KernelAgent {
@@ -307,7 +311,7 @@ impl KernelAgent {
 
     /// Whether another capability slot is free, without taking it.
     pub fn has_cap_slot(&self) -> bool {
-        self.group_state.held_caps < self.group_state.quotas.cap_slots
+        self.group_state.held_caps() < self.group_state.quotas().cap_slots
     }
 
     /// Take one capability slot for a newly issued token. The slot is
@@ -315,16 +319,21 @@ impl KernelAgent {
     /// is never released keeps its slot occupied, by design — the holder
     /// must account for what it holds.
     pub fn acquire_cap_slot(&mut self, cap_id: u64) -> Result<(), KernelObjectsError> {
-        self.group_state.try_acquire_cap()?;
-        self.held_caps.push(cap_id);
+        let slot = self.group_state.try_acquire_cap()?;
+        self.held_caps.push((cap_id, slot));
         Ok(())
     }
 
     pub fn release_cap_slot(&mut self, cap_id: u64) {
-        if let Some(pos) = self.held_caps.iter().position(|c| *c == cap_id) {
-            self.held_caps.remove(pos);
-            self.group_state.release_cap();
+        if let Some(pos) = self.held_caps.iter().position(|(c, _)| *c == cap_id) {
+            let (_, slot) = self.held_caps.remove(pos);
+            let _ = self.group_state.release_cap(slot);
         }
+    }
+
+    /// Capability ids currently held (the slot credentials stay inside).
+    pub fn held_cap_ids(&self) -> Vec<u64> {
+        self.held_caps.iter().map(|(c, _)| *c).collect()
     }
 
     pub fn consume_side_effect(&mut self) -> Result<(), KernelObjectsError> {
@@ -348,16 +357,16 @@ impl KernelAgent {
             "agent {} (group {}): tokens {}/{} bytes {}/{} caps {}/{} side-effects {}/{} attention {}/{}",
             self.id,
             self.group,
-            g.used_tokens,
-            g.quotas.token_budget,
-            g.used_bytes,
-            g.quotas.bytes_budget,
-            g.held_caps,
-            g.quotas.cap_slots,
-            g.used_side_effects,
-            g.quotas.side_effect_budget,
-            g.used_attention,
-            g.quotas.attention_budget,
+            g.used_tokens(),
+            g.quotas().token_budget,
+            g.used_bytes(),
+            g.quotas().bytes_budget,
+            g.held_caps(),
+            g.quotas().cap_slots,
+            g.used_side_effects(),
+            g.quotas().side_effect_budget,
+            g.used_attention(),
+            g.quotas().attention_budget,
         )
     }
 }
@@ -1241,7 +1250,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second, EffectOutcome::Replayed { effect_id: id, result });
-        assert_eq!(ko.agent("a1").unwrap().group_state.used_side_effects, 1);
+        assert_eq!(ko.agent("a1").unwrap().group_state.used_side_effects(), 1);
         // Same key, *different* step: conflict, never a replay of the
         // first result for an effect that did not run (ch. 15).
         let conflict = ko.apply_effect(

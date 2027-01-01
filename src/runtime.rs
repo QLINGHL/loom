@@ -423,7 +423,7 @@ mod tests {
         kernel.approve_tool("bank.transfer").unwrap();
         kernel.intent_submit("agent", "test goal", vec![], Quotas::generous());
         for _ in 0..6 {
-            kernel.record_confirmation("agent");
+            kernel.record_confirmation("operator", "agent");
         }
         World { kernel, events, balance, bank_calls }
     }
